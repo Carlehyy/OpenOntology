@@ -34,11 +34,11 @@ import QuickInputsDialog from './components/QuickInputsDialog'
 import ConversationSummaryDialog from './components/ConversationSummaryDialog'
 import RuleRoutingDialog from './components/RuleRoutingDialog'
 import { ruleRoutingLocation, sameRuleRoutingLocation, writeRuleRoutingLocation, type GuardRoutingNavigation, type RuleRoutingLocation } from './ruleRoutingLocation'
-import DecisionItemsDialog, { useDecisionSummary } from './components/DecisionItemsDialog'
+import DecisionItemsDialog from './components/DecisionItemsDialog'
 import type { AutoLoopRuleCreate } from '@/api/autoloop'
 import { createDecisionSession } from './components/autoloopLogic'
 import { PendingDecisionCard } from './components/PendingDecisionCard'
-import { noteDecisionDialogState, refreshDecisionAlerts } from './decisionAlerts'
+import { noteDecisionDialogState } from './decisionAlerts'
 import { createSummaryScheduler } from './summaryScheduler'
 import { Popover, PopoverContent, PopoverTrigger } from '@/components/ui/popover'
 import { Dialog, DialogTrigger } from '@/components/ui/dialog'
@@ -207,12 +207,6 @@ export default function SuperAssistantPage() {
   const [ruleDraft, setRuleDraft] = useState<{ owner: string | undefined; value: AutoLoopRuleCreate } | null>(null)
   const [decisionSession, setDecisionSession] = useState(createDecisionSession)
   useEffect(() => { setDecisionSession(createDecisionSession()) }, [user?.id])
-  const { summary: decisionSummary, refresh: refreshDecisionSummary } = useDecisionSummary(canUseAutoLoop)
-  // 全局决策提醒（聊天区右上角卡片/系统通知/标题角标）：弹窗内每次刷新摘要时同步对齐，避免卡片
-  // 计数滞后到下一轮轮询；弹窗打开期间用户正在看列表，不再叠加应用内提示
-  const refreshDecisionOverviews = useCallback(async () => {
-    await Promise.all([refreshDecisionSummary(), refreshDecisionAlerts()])
-  }, [refreshDecisionSummary])
   const decisionDialogActive = Boolean(canUseAutoLoop && decisionsOpen)
   useEffect(() => {
     noteDecisionDialogState(decisionDialogActive)
@@ -1721,9 +1715,9 @@ export default function SuperAssistantPage() {
           }}
         />
       )}
-      {canUseAutoLoop && decisionsOpen && <DecisionItemsDialog initialId={decisionId} summary={decisionSummary} session={decisionSession} onSelect={id => {
+      {canUseAutoLoop && decisionsOpen && <DecisionItemsDialog initialId={decisionId} session={decisionSession} onSelect={id => {
         setSearchParams(previous => { const next = new URLSearchParams(previous); next.delete('decision'); next.delete('decisions'); if (id) next.set('decision', id); else next.set('decisions', '1'); return next }, { replace: true })
-      }} onOpenEvent={openAutoLoopEvent} onRefreshSummary={refreshDecisionOverviews} onClose={() => {
+      }} onOpenEvent={openAutoLoopEvent} onClose={() => {
         setDecisionsOpen(false)
         setSearchParams(previous => { const next = new URLSearchParams(previous); next.delete('decision'); next.delete('decisions'); return next }, { replace: true })
       }} />}

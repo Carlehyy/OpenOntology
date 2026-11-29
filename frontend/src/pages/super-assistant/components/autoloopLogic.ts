@@ -1,31 +1,10 @@
 import type { AutoLoopRuleCreate, DecisionItem, DecisionStatus } from '../../../api/autoloop.ts'
 import { parseRuleJson, validateRuleForm } from './ruleRoutingForm.ts'
 
-export const UNFINISHED_STATUSES: DecisionStatus[] = ['open', 'pending_dispatch', 'sending', 'writeback_unknown', 'writeback_failed']
-const DECISION_RECORD_STATUS = 'pending_dispatch,sending,writeback_unknown,writeback_failed,completed,withdrawn,handled'
-
-/** 面向用户的第一层入口：先区分“需要我行动”和“处理记录”。 */
-export const DECISION_VIEWS = {
-  pending: { label: '待我处理', status: 'open' },
-  records: { label: '处理记录', status: DECISION_RECORD_STATUS },
-} as const
-export type DecisionView = keyof typeof DECISION_VIEWS
-
-/** 处理记录内部按执行阶段筛选，底层状态仍由服务端返回并在详情中展示。 */
-export const DECISION_RECORD_FILTERS = {
-  all: { label: '全部', status: DECISION_RECORD_STATUS },
-  processing: { label: '处理中', status: 'pending_dispatch,sending' },
-  attention: { label: '需关注', status: 'writeback_unknown,writeback_failed' },
-  finished: { label: '已结束', status: 'completed,withdrawn,handled' },
-} as const
-export type DecisionRecordFilter = keyof typeof DECISION_RECORD_FILTERS
+const UNFINISHED_STATUSES: DecisionStatus[] = ['open', 'pending_dispatch', 'sending', 'writeback_unknown', 'writeback_failed']
 
 export function isRecommendedLabel(label: string): boolean {
   return /(?:（推荐）|\(推荐\))\s*$/.test(label.trim())
-}
-export const DECISION_STATUS_LABEL: Record<DecisionStatus, string> = {
-  open: '待处理', pending_dispatch: '待派发', sending: '发送中', writeback_unknown: '结果未知',
-  writeback_failed: '写回失败', completed: '已完成', withdrawn: '已撤回', handled: '已人工处理',
 }
 export const STEP_LABEL = {
   never_sent: '从未发送', queued: '排队中', sending: '发送中', unknown: '结果未知',
@@ -33,7 +12,7 @@ export const STEP_LABEL = {
 } as const
 export const SOURCE_LABEL = { watchdog: '看门狗', assistant: '助手', kernel_fallback: '内核兜底' } as const
 export const PRIORITY_LABEL = { high: '高', medium: '中', low: '低' } as const
-export const isUnfinished = (status: DecisionStatus) => UNFINISHED_STATUSES.includes(status)
+const isUnfinished = (status: DecisionStatus) => UNFINISHED_STATUSES.includes(status)
 
 /** 与服务端相同：紧急程度优先，同级等待越久越前；同一时间以 id 固定顺序。 */
 export function sortDecisions(items: DecisionItem[]): DecisionItem[] {
@@ -56,10 +35,8 @@ export function acceptDecision(current: DecisionItem | null, incoming: DecisionI
   return { ...incoming, writebackSteps: [...steps.values()] }
 }
 
-/** 所有未完成卡保留入口；是否可关闭由服务端事务检查，409 后展示最新步骤。 */
-export function canMarkHandled(item: DecisionItem): boolean {
-  return isUnfinished(item.status)
-}
+/** 只有尚未收到决定的事项属于用户待办。 */
+export const isPendingDecision = (item: DecisionItem) => item.status === 'open'
 
 /** 只接受后端 issueUrl；协议校验不构造或猜测 Issue 路径。 */
 export function trustedIssueUrl(value?: string | null): string | null {
@@ -141,7 +118,7 @@ export interface DecisionSession {
   items: Map<string, DecisionItem>
   requests: Map<string, DecisionRequest>
   inFlight: Set<string>
-  listeners: Set<() => void>
+  listeners: Set<(acceptedId?: string) => void>
 }
 export function createDecisionSession(): DecisionSession {
   return { items: new Map(), requests: new Map(), inFlight: new Set(), listeners: new Set() }

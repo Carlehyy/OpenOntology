@@ -1336,7 +1336,7 @@ interface AutoLoopMockOptions {
   /** 按事件 ID 覆盖 trace 详情；null 表示无回执（客户端应回落 GET /events/:id） */
   traceDetails?: Record<string, Partial<AutoLoopTraceDetail> | null>
   ruleMutation?: (path: string, body: Record<string, unknown>, call: number) => { status?: number; detail?: string; delay?: Promise<void> }
-  mutation?: (item: DecisionItem, kind: 'decide' | 'mark-handled', body: Record<string, unknown>, call: number) => { status?: number; item?: DecisionItem; detail?: string; delay?: Promise<void> }
+  mutation?: (item: DecisionItem, kind: 'decide' | 'mark-handled', body: Record<string, unknown>, call: number) => { status?: number; item?: DecisionItem; detail?: string; delay?: Promise<void>; disconnect?: boolean }
   /** 生效研判策略（GET /routing-policy）的初始状态；省略为平台默认 v0。用例可直接改写 api.policy 模拟并发写入。 */
   policy?: Partial<AutoLoopRoutingPolicy>
   /** 试运行（POST /routing-policy/preview）返回的建议动作；默认建议转人工 */
@@ -1353,6 +1353,7 @@ async function mockAutoLoop(page: Page, options: AutoLoopMockOptions = {}) {
   const traces = structuredClone(options.traces ?? [])
   const calls: { method: string; path: string; body: Record<string, unknown> }[] = []
   const eventQueries: URLSearchParams[] = []
+  const decisionQueries: URLSearchParams[] = []
   const statsDays: number[] = []
   // 分类计数：断言「只读、零写入」时直接读计数，不必再从 calls 里按路径反推
   const ruleCreates: Record<string, unknown>[] = []
@@ -1477,7 +1478,10 @@ async function mockAutoLoop(page: Page, options: AutoLoopMockOptions = {}) {
       const counts = { openCount: count('open'), pendingDispatchCount: count('pending_dispatch'), sendingCount: count('sending'), unknownCount: count('writeback_unknown'), failedCount: count('writeback_failed') }
       return json(route, { ...counts, unfinishedTotal: Object.values(counts).reduce((a, b) => a + b, 0) })
     }
-    if (path === '/decision-items') return json(route, { items: decisions.filter(item => (url.searchParams.get('status') ?? '').split(',').includes(item.status)), hasMore: false, nextCursor: null })
+    if (path === '/decision-items') {
+      decisionQueries.push(url.searchParams)
+      return json(route, { items: decisions.filter(item => (url.searchParams.get('status') ?? '').split(',').includes(item.status)), hasMore: false, nextCursor: null })
+    }
     const decisionMatch = path.match(/^\/decision-items\/([^/]+)(?:\/(decide|mark-handled))?$/)
     if (decisionMatch) {
       const index = decisions.findIndex(item => item.id === decisionMatch[1])
@@ -1487,19 +1491,20 @@ async function mockAutoLoop(page: Page, options: AutoLoopMockOptions = {}) {
         const result = options.mutation?.(structuredClone(item), kind, body ?? {}, ++mutationCalls)
         if (result?.item) decisions[index] = result.item
         if (result?.delay) await result.delay
+        if (result?.disconnect) return route.abort('connectionreset')
         if (result?.status && result.status >= 400) return route.fulfill({ status: result.status, contentType: 'application/json', body: JSON.stringify({ detail: result.detail ?? '模拟服务端冲突' }) })
         if (!result?.item) {
           const updatedAt = new Date(new Date(item.updatedAt).getTime() + 60000).toISOString()
           decisions[index] = { ...item, contentVersion: item.contentVersion + 1, status: kind === 'decide' ? 'pending_dispatch' : 'handled', updatedAt, ...(kind === 'mark-handled' ? { resolution: { kind: 'handled', actor: 'fixture-user', at: updatedAt } } : {}) }
         }
-        return json(route, decisions[index])
+        return json(route, decisions[index], result?.status ?? (kind === 'decide' ? 202 : 200))
       }
       return json(route, item)
     }
     return route.fulfill({ status: 404 })
   })
   return {
-    rules, decisions, calls, eventQueries, statsDays,
+    rules, decisions, calls, eventQueries, decisionQueries, statsDays,
     ruleCreates, rulePatches, ruleDeletes, policy, policyPatches, policyPreviews,
   }
 }
@@ -3017,7 +3022,7 @@ test('AutoLoop 模拟：重复通知去重后事件流水仅一条', async ({ pa
   expect(api.eventQueries.every(query => !query.has('cursor'))).toBe(true)
 })
 
-test('AutoLoop 模拟：待办与关注计数、分组排序、HTTP 环境提交及独立人工关闭', async ({ page }) => {
+test('AutoLoop 模拟：仅显示待决策、按优先级排序，提交或关闭后移出待办', async ({ page }) => {
   await seedAuth(page)
   await mockApis(page)
   await page.addInitScript(() => { Object.defineProperty(window.crypto, 'randomUUID', { value: undefined, configurable: true }) })
@@ -3044,32 +3049,38 @@ test('AutoLoop 模拟：待办与关注计数、分组排序、HTTP 环境提交
   await dialog.getByRole('radio', { name: '继续当前方案', exact: true }).check()
   await dialog.getByRole('textbox', { name: '补充答复' }).fill('确认继续，保留对账')
   await dialog.getByRole('button', { name: '提交决定', exact: true }).click()
-  await expect(dialog.getByText('决定已受理，等待写回 Multica 评论。', { exact: true })).toBeVisible()
+  await expect(page.getByText('已收到你的决定', { exact: true })).toBeVisible()
+  await expect(page).toHaveURL(/decisions=1/)
+  await expect(cards).toHaveCount(2)
+  await expect(cards.filter({ hasText: '决策 high-old' })).toHaveCount(0)
+  const heading = dialog.getByRole('heading', { name: /^待办事项/ })
+  await expect(heading).toHaveText(/待办事项\s*2/)
+  await expect(heading).toBeFocused()
+  await expect(dialog.getByRole('tablist')).toHaveCount(0)
+  await expect(dialog.getByText(/需关注|处理记录/)).toHaveCount(0)
   expect(api.calls.filter(call => call.path.endsWith('/decide'))).toHaveLength(1)
   const submitted = api.calls.find(call => call.path.endsWith('/decide'))!.body
   expect(submitted).toMatchObject({ expectedContentVersion: 2, optionId: 'continue', freeText: '确认继续，保留对账' })
   expect(submitted.idempotencyKey).toEqual(expect.any(String))
-  await expect(dialog.getByRole('tab', { name: '待我处理 2', exact: true })).toBeVisible()
-  await dialog.getByRole('tab', { name: '处理记录', exact: true }).click()
-  await dialog.getByRole('group', { name: '处理记录筛选' }).getByRole('button', { name: '处理中', exact: true }).click()
-  await expect(dialog.getByRole('region', { name: '事项列表' }).getByRole('button')).toHaveCount(3)
-  await dialog.getByRole('group', { name: '处理记录筛选' }).getByRole('button', { name: '需关注', exact: true }).click()
-  await dialog.getByRole('button', { name: /决策 unknown/ }).click()
-  await expect(dialog.getByText('外部结果待核实。该动作可能已经生效，系统正在核对处理记录。', { exact: true })).toBeVisible()
-  await expect(dialog.getByRole('button', { name: '关闭本地事项', exact: true })).toBeEnabled()
-  await dialog.getByRole('group', { name: '处理记录筛选' }).getByRole('button', { name: '处理中', exact: true }).click()
-  await dialog.getByRole('button', { name: /决策 pending/ }).click()
+
+  await cards.filter({ hasText: '决策 high-new' }).click()
   await confirmDecisionClosure(page)
-  await expect(dialog.getByRole('region', { name: '处理历史' })).toContainText('fixture-user')
+  await expect(page.getByText('已关闭本地事项', { exact: true })).toBeVisible()
+  await expect(cards).toHaveCount(1)
+  await expect(cards.first()).toContainText('决策 low')
+  await expect(heading).toHaveText(/待办事项\s*1/)
   await expect(page.getByRole('dialog')).toHaveCount(1)
   expect(api.calls.filter(call => call.path.endsWith('/mark-handled'))).toHaveLength(1)
   const handled = api.calls.find(call => call.path.endsWith('/mark-handled'))!
+  expect(handled.path).toBe('/decision-items/high-new/mark-handled')
   expect(Object.keys(handled.body).sort()).toEqual(['expectedContentVersion', 'idempotencyKey'])
-  await expect(dialog.getByRole('button', { name: '需关注 2', exact: true })).toBeVisible()
-  await dialog.getByRole('group', { name: '处理记录筛选' }).getByRole('button', { name: '已结束', exact: true }).click()
-  await dialog.getByRole('button', { name: /决策 history/ }).click()
-  await expect(dialog.getByRole('region', { name: '处理历史' })).toContainText('提交选项：继续当前方案')
-  await expect(dialog.getByRole('region', { name: '处理历史' })).toContainText('答复内容：历史补充')
+
+  await cards.first().click()
+  await confirmDecisionClosure(page)
+  await expect(cards).toHaveCount(0)
+  await expect(dialog.getByText('当前没有需要你决定的事项。', { exact: true })).toBeVisible()
+  await expect(heading).toHaveText(/待办事项\s*0/)
+  expect(new Set(api.decisionQueries.map(query => query.get('status')))).toEqual(new Set(['open']))
 })
 
 for (const viewport of [{ width: 1280, height: 720 }, { width: 390, height: 844 }]) {
@@ -3102,7 +3113,7 @@ for (const viewport of [{ width: 1280, height: 720 }, { width: 390, height: 844 
     const confirmation = page.getByRole('dialog', { name: '关闭本地事项？', exact: true })
     await expect(confirmation.getByRole('button', { name: '取消', exact: true })).toBeFocused()
     await expect.poll(() => confirmation.evaluate(element => getComputedStyle(element).opacity)).toBe('1')
-    await expect(confirmation).toContainText('关联任务仍需在原系统查看')
+    await expect(confirmation).toContainText('此操作不代表关联任务已完成')
     expect(api.calls).toHaveLength(0)
     await confirmation.getByRole('button', { name: '取消', exact: true }).click()
     await expect(close).toBeFocused()
@@ -3184,20 +3195,23 @@ test('AutoLoop 模拟：412 内容更新清空选择，重新阅读后以新版�
   await dialog.getByRole('textbox', { name: '补充答复' }).fill('旧版补充')
   await dialog.getByRole('button', { name: '提交决定', exact: true }).click()
   await expect(dialog.getByText('更新后的待决定问题', { exact: true })).toBeVisible()
-  await expect(dialog.getByText('事项版本已变化。已刷新当前内容与步骤，请重新阅读后确认本次操作。', { exact: true })).toBeVisible()
+  await expect(dialog.getByRole('status').filter({ hasText: '事项内容已更新' })).toContainText('请重新阅读问题并确认答复')
   await expect(dialog.getByRole('radio', { name: '继续当前方案', exact: true })).not.toBeChecked()
   await expect(dialog.getByRole('textbox', { name: '补充答复' })).toHaveValue('')
   await expect(dialog.getByRole('button', { name: '提交决定', exact: true })).toBeDisabled()
   expect(api.calls).toHaveLength(1)
   await dialog.getByRole('textbox', { name: '补充答复' }).fill('重新阅读后的补充')
   await dialog.getByRole('button', { name: '提交决定', exact: true }).click()
-  await expect(dialog.getByText('决定已受理，等待写回 Multica 评论。', { exact: true })).toBeVisible()
+  await expect(page.getByText('已收到你的决定', { exact: true })).toBeVisible()
+  await expect(dialog.getByText('当前没有需要你决定的事项。', { exact: true })).toBeVisible()
+  expect(api.calls).toHaveLength(2)
   expect(api.calls[0].body.expectedContentVersion).toBe(2)
-  expect(api.calls[1].body.expectedContentVersion).toBe(3)
+  expect(api.calls[1].body).toMatchObject({ expectedContentVersion: 3, freeText: '重新阅读后的补充' })
+  expect(api.calls[1].body).not.toHaveProperty('optionId')
   expect(api.calls[1].body.idempotencyKey).not.toBe(api.calls[0].body.idempotencyKey)
 })
 
-test('AutoLoop 模拟：未知请求关闭重开后沿用原幂等键，提交中不重复发送', async ({ page }) => {
+test('AutoLoop 模拟：断线关闭重开后核实原提交，核实中不重复发送', async ({ page }) => {
   await seedAuth(page)
   await mockApis(page)
   let release = () => {}
@@ -3205,99 +3219,85 @@ test('AutoLoop 模拟：未知请求关闭重开后沿用原幂等键，提交�
   const api = await mockAutoLoop(page, {
     decisions: [decisionFixture('retry')],
     mutation: (item, _kind, _body, call) => call === 1
-      ? { status: 503, detail: '模拟受理后断连', item: { ...item, contentVersion: 3, status: 'pending_dispatch', updatedAt: '2026-11-14T08:01:00Z' } }
-      : { delay: pending, item: { ...item, contentVersion: 4, status: 'completed', alreadyProcessed: true, updatedAt: '2026-11-14T08:02:00Z', resolution: { kind: 'completed', optionId: 'continue', optionLabel: '继续当前方案', actor: 'fixture-user', at: '2026-11-14T08:02:00Z' } } },
+      ? { disconnect: true, item: { ...item, contentVersion: 3, status: 'pending_dispatch', updatedAt: '2026-11-14T08:01:00Z' } }
+      : { status: 200, delay: pending, item: { ...item, contentVersion: 4, status: 'completed', alreadyProcessed: true, updatedAt: '2026-11-14T08:02:00Z' } },
   })
   await page.goto('/#/super-assistant?decision=retry')
   const dialog = page.getByRole('dialog', { name: '决策事项', exact: true })
+  const verify = dialog.getByRole('button', { name: '核实上次提交', exact: true })
   await dialog.getByRole('radio', { name: '继续当前方案', exact: true }).check()
+  await dialog.getByRole('textbox', { name: '补充答复' }).fill('保留这份原答复')
   await dialog.getByRole('button', { name: '提交决定', exact: true }).click()
-  await expect(dialog.getByRole('button', { name: '重试原请求', exact: true })).toBeEnabled()
+  await expect(verify).toBeEnabled()
+  await expect(page.getByText('已收到你的决定', { exact: true })).toHaveCount(0)
   await page.keyboard.press('Escape')
   await expect(dialog).toHaveCount(0)
   const retryMenu = await openChatActionsMenu(page)
   await retryMenu.locator('[data-ctx-item="decisions"]').click()
-  await dialog.getByRole('tab', { name: '处理记录', exact: true }).click()
-  await dialog.getByRole('group', { name: '处理记录筛选' }).getByRole('button', { name: '处理中', exact: true }).click()
-  await dialog.getByRole('button', { name: /决策 retry/ }).click()
-  await expect(dialog.getByRole('button', { name: '关闭本地事项', exact: true })).toBeDisabled()
-  await dialog.getByRole('button', { name: '重试原请求', exact: true }).click()
-  await expect.poll(() => api.calls.length).toBe(2)
-  await expect(dialog.getByRole('button', { name: '重试原请求', exact: true })).toBeDisabled()
-  expect(api.calls[1]).toEqual(api.calls[0])
-  expect(api.calls[1].body.expectedContentVersion).toBe(2)
-  release()
-  await expect(dialog.getByText('该请求已处理，已显示已有结果。', { exact: true })).toBeVisible()
-  await expect(dialog.getByRole('region', { name: '处理历史' })).toContainText('继续当前方案')
+  await expect(dialog.getByRole('heading', { name: /^待办事项/ })).toHaveText(/待办事项\s*0/)
+  await dialog.getByRole('region', { name: '未核实的提交' }).getByRole('button', { name: '决策 retry', exact: true }).click()
   await expect(dialog.getByRole('button', { name: '关闭本地事项', exact: true })).toHaveCount(0)
+  try {
+    await verify.click()
+    await expect.poll(() => api.calls.length).toBe(2)
+    await expect(dialog.getByRole('status').filter({ hasText: '正在确认提交' })).toBeVisible()
+    await expect(verify).toHaveCount(0)
+    await page.keyboard.press('Enter')
+    expect(api.calls).toHaveLength(2)
+    expect(api.calls[1]).toEqual(api.calls[0])
+    expect(api.calls[1].body).toMatchObject({ expectedContentVersion: 2, optionId: 'continue', freeText: '保留这份原答复', idempotencyKey: expect.any(String) })
+  } finally {
+    release()
+  }
+  await expect(page.getByText('已收到你的决定', { exact: true })).toBeVisible()
+  await expect(page).toHaveURL(/decisions=1/)
+  await expect(dialog.getByRole('region', { name: '未核实的提交' })).toHaveCount(0)
+  await expect(dialog.getByText('当前没有需要你决定的事项。', { exact: true })).toBeVisible()
   expect(api.decisions[0].contentVersion).toBe(4)
   expect(api.calls).toHaveLength(2)
 })
 
-test('AutoLoop 模拟：人工关闭412不取消先赢决定，刷新重确认后才安全关闭', async ({ page }) => {
-  await seedAuth(page)
-  await mockApis(page)
-  const original = decisionFixture('closing')
-  const api = await mockAutoLoop(page, {
-    decisions: [original],
-    mutation: (item, _kind, _body, call) => call === 1 ? {
-      status: 412, detail: '决定已受理，版本已变化；排队步骤尚未发送',
-      item: { ...item, contentVersion: 3, status: 'pending_dispatch', writebackSteps: [{ id: 'write-comment', kind: 'comment', state: 'never_sent' }], updatedAt: '2026-11-14T08:01:00Z' },
-    } : {},
-  })
-  await page.goto('/#/super-assistant?decision=closing')
-  const dialog = page.getByRole('dialog', { name: '决策事项', exact: true })
-  await confirmDecisionClosure(page)
-  await expect(dialog.getByRole('alert')).toContainText('决定已受理，版本已变化')
-  await expect(dialog.getByText('事项版本已变化。已刷新当前内容与步骤，请重新阅读后确认本次操作。', { exact: true })).toBeVisible()
-  await expect(dialog.getByRole('region', { name: '动作步骤' })).toContainText('从未发送')
-  await expect(dialog.getByRole('button', { name: '提交决定', exact: true })).toHaveCount(0)
-  await expect(dialog.getByRole('button', { name: '关闭本地事项', exact: true })).toBeEnabled()
-  expect(api.decisions[0].status).toBe('pending_dispatch')
-  expect(api.decisions[0].contentVersion).toBe(3)
-  expect(api.calls).toHaveLength(1)
-  await confirmDecisionClosure(page)
-  await expect(dialog.getByRole('region', { name: '处理历史' })).toContainText('已人工处理')
-  expect(api.calls).toHaveLength(2)
-  expect(api.calls.map(call => call.body.expectedContentVersion)).toEqual([2, 3])
-  expect(api.calls[1].body.idempotencyKey).not.toBe(api.calls[0].body.idempotencyKey)
-  expect(api.decisions[0].contentVersion).toBe(4)
-  api.decisions[0] = { ...original, updatedAt: '2026-11-14T08:09:00Z' }
-  await dialog.getByRole('button', { name: '刷新决策事项' }).click()
-  await expect(dialog.getByRole('button', { name: '关闭本地事项', exact: true })).toHaveCount(0)
-  await expect(dialog.getByRole('region', { name: '处理历史' })).toContainText('已人工处理')
-  await expect(dialog.getByRole('region', { name: '事项列表' }).getByRole('button')).toHaveCount(0)
-  expect(api.calls.every(call => call.path.endsWith('/mark-handled'))).toBe(true)
-})
-
-for (const blocked of ['sending', 'writeback_failed'] as const) {
-  test(`AutoLoop 模拟：${blocked} 含发送事实时人工关闭409保留原因与逐步骤，不引导刷新重试`, async ({ page }) => {
+for (const { status, resultingStatus } of [
+  { status: 412, resultingStatus: 'pending_dispatch' },
+  { status: 409, resultingStatus: 'sending' },
+] as const) {
+  test(`AutoLoop 模拟：关闭遇到 ${status} 时不取消先赢决定，也不再提供关闭入口`, async ({ page }) => {
     await seedAuth(page)
     await mockApis(page)
-    const steps: DecisionItem['writebackSteps'] = blocked === 'sending'
-      ? [{ id: 'write-comment', kind: 'comment', state: 'sending' }]
-      : [{ id: 'write-comment', kind: 'comment', state: 'confirmed' }, { id: 'resume', kind: 'resume', state: 'unknown' }]
-    const reason = blocked === 'sending' ? '步骤已被认领并正在发送，不能关闭' : '评论已确认且继续处理结果未知，不能关闭'
+    const original = decisionFixture('closing')
     const api = await mockAutoLoop(page, {
-      decisions: [decisionFixture('blocked', { status: blocked, writebackSteps: steps })],
-      mutation: () => ({ status: 409, detail: reason }),
+      decisions: [original],
+      mutation: item => ({
+        status, detail: '决定已受理，版本已变化',
+        item: { ...item, contentVersion: 3, status: resultingStatus, writebackSteps: [{ id: 'write-comment', kind: 'comment', state: resultingStatus === 'sending' ? 'sending' : 'never_sent' }], updatedAt: '2026-11-14T08:01:00Z' },
+      }),
     })
-    await page.goto('/#/super-assistant?decision=blocked')
+    await page.goto('/#/super-assistant?decision=closing')
     const dialog = page.getByRole('dialog', { name: '决策事项', exact: true })
     await confirmDecisionClosure(page)
-    await expect(dialog.getByRole('alert')).toContainText(reason)
-    await expect(dialog.getByText('当前操作未被接受。已刷新状态与步骤，请结合返回原因确认后续处理。', { exact: true })).toBeVisible()
-    const actions = dialog.getByRole('region', { name: '动作步骤' })
-    await expect(actions).toContainText(blocked === 'sending' ? '发送中' : '已确认')
-    if (blocked === 'writeback_failed') await expect(actions).toContainText('结果未知')
-    await expect(dialog.getByText(/刷新后重试/)).toHaveCount(0)
-    await expect(dialog.getByRole('region', { name: '处理历史' })).toHaveCount(0)
+    const noDecision = dialog.getByText('此事项已无需你决定。', { exact: true })
+    await expect(noDecision).toBeVisible()
+    await expect(dialog.getByRole('region', { name: '决策操作' })).toHaveCount(0)
+    await expect(dialog.getByRole('alert')).toHaveCount(0)
+    await expect(dialog.getByRole('region', { name: '动作步骤' })).toHaveCount(0)
+    await expect(page.getByText('已关闭本地事项', { exact: true })).toHaveCount(0)
+    expect(api.decisions[0].status).toBe(resultingStatus)
+    expect(api.decisions[0].contentVersion).toBe(3)
     expect(api.calls).toHaveLength(1)
-    expect(api.decisions[0].contentVersion).toBe(2)
+    expect(api.calls[0].path).toBe('/decision-items/closing/mark-handled')
+    expect(api.calls[0].body.expectedContentVersion).toBe(2)
+
+    // 迟到的旧版本不得重新提供决策或关闭入口。
+    api.decisions[0] = { ...original, updatedAt: '2026-11-14T08:09:00Z' }
+    const stale = page.waitForResponse(response => response.url().endsWith('/decision-items/closing'))
     await dialog.getByRole('button', { name: '刷新决策事项' }).click()
-    await expect(dialog.getByRole('alert')).toContainText(reason)
+    expect((await stale).ok()).toBe(true)
+    await expect(dialog.getByRole('region', { name: '事项列表' }).getByRole('button')).toHaveCount(0)
+    await expect(noDecision).toBeVisible()
+    await expect(dialog.getByRole('region', { name: '决策操作' })).toHaveCount(0)
+    await dialog.getByRole('button', { name: '返回事项列表', exact: true }).click()
+    await expect(dialog.getByRole('heading', { name: /^待办事项/ })).toBeFocused()
     expect(api.calls).toHaveLength(1)
-    expect(api.calls[0].path).toBe('/decision-items/blocked/mark-handled')
   })
 }
 

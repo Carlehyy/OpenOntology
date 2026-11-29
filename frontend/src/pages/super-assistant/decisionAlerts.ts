@@ -1,9 +1,8 @@
 /**
  * 待处理决策事项提醒的运行时：全局唯一轮询器 + 跨页面共享的提醒状态。
  *
- * 由 App 根部的 DecisionAlertHub 启停，超级助手页的提醒卡片与决策弹窗的摘要刷新共用
- * 同一份状态。与 DecisionItemsDialog.useDecisionSummary（仅前台、仅超级助手页）的差异是
- * 刻意的：提醒最需要的恰恰是标签页在后台、用户停在平台其它页面的时刻。
+ * 由 App 根部的 DecisionAlertHub 启停，提醒卡片、标题角标和决策弹窗共用待办计数。
+ * 用户停在平台其它页面或标签页在后台时，轮询仍继续。
  *
  * 同一事件按用户此刻是否在看本页面只走一条通道，避免重复打扰：
  * - 可见且持有焦点：应用内 toast（决策弹窗打开期间不叠加——用户正在看）；
@@ -18,7 +17,6 @@ import {
   ATTENTION_PULSE_MS,
   DECISION_ALERT_POLL_MS,
   INITIAL_DECISION_ALERT_MODEL,
-  attentionCountOf,
   baseDocumentTitle,
   decisionAlertContent,
   decisionDocumentTitle,
@@ -125,7 +123,7 @@ export async function refreshDecisionAlerts(now: number = Date.now()): Promise<v
     if (request !== generation) return
     const { model, events } = reduceDecisionAlerts(useDecisionAlertStore.getState(), summary, items, now)
     useDecisionAlertStore.setState(model)
-    syncDocumentTitle(attentionCountOf(model))
+    syncDocumentTitle(model.openCount)
     for (const event of events) {
       // 新到达才驱动卡片的注意力动效；长期未处理的进位提醒由提示通道承担，卡片本就在那里
       if (event.type !== 'stale') useDecisionAlertStore.setState({ pulseUntil: Date.now() + ATTENTION_PULSE_MS })

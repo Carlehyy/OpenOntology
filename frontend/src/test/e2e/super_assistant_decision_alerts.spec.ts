@@ -24,8 +24,8 @@ type AlertWindow = Window & {
   __decisionNotifications: FakeNotification[]
 }
 
-const json = (route: Route, data: unknown) => route.fulfill({
-  status: 200,
+const json = (route: Route, data: unknown, status = 200) => route.fulfill({
+  status,
   contentType: 'application/json',
   body: JSON.stringify({ data }),
 })
@@ -84,6 +84,8 @@ async function mockDecisionAlerts(page: Page, initial: DecisionItem[]) {
     decisions: [...initial],
     summaryRequests: 0,
     handled: [] as string[],
+    /** 决策变更请求（decide / mark-handled）：用于断言「确认之前没有任何写入」 */
+    mutations: [] as string[],
   }
   // 其余接口一律 404：本 spec 只关心决策提醒链路，不依赖的入口保持不可达。
   // 按路径前缀匹配而非 `**/api/**`：后者会连 Vite 的 /src/api/*.ts 源码模块一并拦截，页面直接白屏
@@ -98,6 +100,10 @@ async function mockDecisionAlerts(page: Page, initial: DecisionItem[]) {
   await page.route('**/api/v2/super-assistant/**', route => {
     const url = new URL(route.request().url())
     const path = url.pathname
+    const method = route.request().method()
+    if (method === 'POST' && path.startsWith('/api/v2/super-assistant/autoloop/decision-items/')) {
+      state.mutations.push(`${method} ${path}`)
+    }
     const count = (value: DecisionStatus) => state.decisions.filter(item => item.status === value).length
     if (path === '/api/v2/super-assistant/autoloop/rules') return json(route, [])
     if (path === '/api/v2/super-assistant/autoloop/decision-items/summary') {
@@ -112,13 +118,18 @@ async function mockDecisionAlerts(page: Page, initial: DecisionItem[]) {
       const statuses = (url.searchParams.get('status') ?? '').split(',')
       return json(route, { items: state.decisions.filter(item => statuses.includes(item.status)), hasMore: false, nextCursor: null })
     }
-    const itemPath = path.match(/^\/api\/v2\/super-assistant\/autoloop\/decision-items\/([^/]+)(\/mark-handled)?$/)
+    const itemPath = path.match(/^\/api\/v2\/super-assistant\/autoloop\/decision-items\/([^/]+)(?:\/(mark-handled|decide))?$/)
     if (itemPath) {
       const item = state.decisions.find(entry => entry.id === itemPath[1])
       if (!item) return route.fulfill({ status: 404, contentType: 'application/json', body: '{"detail":"Not Found"}' })
-      if (itemPath[2]) {
+      if (method === 'POST' && itemPath[2] === 'mark-handled') {
         state.handled.push(item.id)
         item.status = 'handled'
+        item.contentVersion++
+      } else if (method === 'POST' && itemPath[2] === 'decide') {
+        item.status = 'pending_dispatch'
+        item.contentVersion++
+        return json(route, item, 202)
       }
       return json(route, item)
     }
@@ -202,10 +213,21 @@ test.describe('待处理决策事项提醒', () => {
     })).toBe(true)
 
     await card.getByRole('button', { name: /查看待决策事项/ }).click()
-    const dialog = page.getByRole('dialog')
+    const dialog = page.getByRole('dialog', { name: '决策事项', exact: true })
     await expect(dialog).toBeVisible()
     await expect(dialog.getByText('决定由谁刷新镜像 pin 并重新部署').first()).toBeVisible()
     await expect(page).toHaveURL(/decisions=1/)
+
+    // 弹窗只保留待决策清单：没有状态分区、处理历史与记录筛选
+    await expect(dialog.getByRole('heading', { name: '待办事项' })).toBeVisible()
+    await expect(dialog.getByRole('tab')).toHaveCount(0)
+    await expect(dialog.getByText('待我处理')).toHaveCount(0)
+    await expect(dialog.getByText('处理记录')).toHaveCount(0)
+    await expect(dialog.getByText('需关注')).toHaveCount(0)
+    await expect(dialog.getByRole('group', { name: '处理记录筛选' })).toHaveCount(0)
+    await expect(dialog.getByText('处理历史')).toHaveCount(0)
+    await expect(dialog.getByText('写回失败')).toHaveCount(0)
+    await expect(dialog.getByText('结果未知')).toHaveCount(0)
 
     // 原有右键入口不受影响
     await page.keyboard.press('Escape')
@@ -263,9 +285,14 @@ test.describe('待处理决策事项提醒', () => {
     await dialog.getByRole('button', { name: '关闭本地事项', exact: true }).click()
     const confirmation = page.getByRole('dialog', { name: '关闭本地事项？', exact: true })
     await expect(confirmation).toBeVisible()
+    // 确认之前不产生任何写入：既没有关闭请求，也没有其它决策变更
     expect(state.handled).toEqual([])
+    expect(state.mutations).toEqual([])
     await confirmation.getByRole('button', { name: '确认关闭', exact: true }).click()
+    // 关闭结果当场告知用户
+    await expect(toasts(page, '已关闭本地事项')).toHaveCount(1)
     await expect.poll(() => state.handled).toEqual(['d-2'])
+    await expect.poll(() => state.mutations).toEqual(['POST /api/v2/super-assistant/autoloop/decision-items/d-2/mark-handled'])
     await expect(page.getByTestId('super-assistant-pending-decisions')).toHaveCount(0)
     await expect(page).toHaveTitle('OpenOntology')
   })
@@ -419,7 +446,7 @@ test.describe('待处理决策事项提醒', () => {
     await refreshAlerts(page, Date.now() + 2 * HOUR)
     const stale = toasts(page, '超级助手：决策事项长期未处理')
     await expect(stale).toHaveCount(1)
-    await expect(stale).toContainText('1 项决策已等待 1 天')
+    await expect(stale).toContainText('1 项决策已等待 1 天，请查看待办事项。')
 
     await refreshAlerts(page, Date.now() + 3 * HOUR)
     await expect(stale).toHaveCount(1)
@@ -427,6 +454,70 @@ test.describe('待处理决策事项提醒', () => {
     await stale.getByRole('button', { name: '查看' }).click()
     await expect(page).toHaveURL(/decision=d-6/)
     await expect(page.getByRole('dialog')).toBeVisible()
+  })
+
+  test('只有待决策(open)驱动提醒：失败、未知与处理中事项既不计入计数也不打扰用户', async ({ page }) => {
+    await seedAuth(page)
+    await mockDesktopNotifications(page, 'granted')
+    const state = await mockDecisionAlerts(page, [
+      decision('d-11', new Date().toISOString(), '写回失败的事项', 'writeback_failed'),
+      decision('d-12', new Date().toISOString(), '结果未知的事项', 'writeback_unknown'),
+      decision('d-13', new Date().toISOString(), '处理中的事项', 'pending_dispatch'),
+    ])
+    await page.goto('/#/super-assistant')
+    await expect(page.getByTestId('super-assistant-composer')).toBeVisible()
+
+    // 后台标签页：非待决策事项既不触发系统通知，也不进卡片与标题角标
+    await setPageAttention(page, 'hidden')
+    await refreshAlerts(page)
+    expect(await notificationsOf(page)).toEqual([])
+    await expect(page.locator('[data-sonner-toast]')).toHaveCount(0)
+    await expect(page.getByTestId('super-assistant-pending-decisions')).toHaveCount(0)
+    await expect(page.getByTestId('super-assistant-pending-decisions-failed')).toHaveCount(0)
+    await expect(page).toHaveTitle('OpenOntology')
+
+    // 回到前台后新到的非待决策事项同样不触发应用内提示
+    state.decisions.push(decision('d-14', new Date().toISOString(), '后到的失败事项', 'writeback_failed'))
+    await setPageAttention(page, 'focused')
+    await refreshAlerts(page)
+    expect(await notificationsOf(page)).toEqual([])
+    await expect(page.locator('[data-sonner-toast]')).toHaveCount(0)
+    await expect(page.getByTestId('super-assistant-pending-decisions')).toHaveCount(0)
+    await expect(page).toHaveTitle('OpenOntology')
+  })
+
+  test('待决策事项转为非待决策状态后：计数与标题角标归零，也不出现失败类提醒', async ({ page }) => {
+    await seedAuth(page)
+    await mockDesktopNotifications(page, 'granted')
+    const state = await mockDecisionAlerts(page, [decision('d-15', new Date().toISOString(), '待决策后转为失败的事项')])
+    await page.goto('/#/super-assistant')
+    await expect(page.getByTestId('super-assistant-pending-decisions-count')).toHaveText('1')
+    await expect(page).toHaveTitle('(1) OpenOntology')
+
+    state.decisions[0].status = 'writeback_failed'
+    await setPageAttention(page, 'focused')
+    await refreshAlerts(page)
+    await expect(page.getByTestId('super-assistant-pending-decisions')).toHaveCount(0)
+    await expect(page).toHaveTitle('OpenOntology')
+    await expect(page.locator('[data-sonner-toast]')).toHaveCount(0)
+    expect(await notificationsOf(page)).toEqual([])
+  })
+
+  test('深链打开已无需决定的事项：只说明无需决定，不再提供状态、历史与筛选视图', async ({ page }) => {
+    await seedAuth(page)
+    await mockDecisionAlerts(page, [decision('d-16', new Date().toISOString(), '已由他人处理的事项', 'handled')])
+    await page.goto('/#/super-assistant?decision=d-16')
+    const dialog = page.getByRole('dialog', { name: '决策事项', exact: true })
+    await expect(dialog).toBeVisible()
+    await expect(dialog.getByText('此事项已无需你决定。')).toBeVisible()
+    await expect(dialog.getByText('当前没有需要你决定的事项。')).toBeVisible()
+    await expect(dialog.getByRole('tab')).toHaveCount(0)
+    await expect(dialog.getByRole('group', { name: '处理记录筛选' })).toHaveCount(0)
+    await expect(dialog.getByText('处理历史')).toHaveCount(0)
+    await expect(dialog.getByText('写回失败')).toHaveCount(0)
+    await expect(dialog.getByText('结果未知')).toHaveCount(0)
+    await expect(dialog.getByRole('button', { name: '关闭本地事项', exact: true })).toHaveCount(0)
+    await expect(dialog.getByRole('button', { name: '提交决定', exact: true })).toHaveCount(0)
   })
 
   test('无 super_assistant 菜单授权：不轮询决策摘要、不提示、标题不变', async ({ page }) => {

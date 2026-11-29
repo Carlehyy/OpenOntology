@@ -3,8 +3,7 @@
  *
  * 决策事项由后台看门狗与事件路由创建，后端没有任何推送给浏览器的事件，提醒只能
  * 建立在对 summary 的周期轮询之上：
- * - 「需要你处理」= 待决策(open) + 失败/未知(writeback_failed + writeback_unknown)；
- *   处理中(pending_dispatch/sending)由系统自动推进，不计入提醒，处理完成即自然消失。
+ * - 只提醒仍需要用户决定的事项（open）；系统后续执行不计入提醒。
  * - 首次观测只建立基线：页面打开前就已存在的事项不当作「新到达」打扰用户，由卡片与
  *   标签页标题角标持续可见。
  * - 长期未处理不做超时丢弃（服务端没有过期语义，静默丢弃风险高于提醒）：按最老待决策
@@ -34,7 +33,6 @@ export interface DecisionAlertItem {
 
 export interface DecisionAlertModel {
   openCount: number
-  failedCount: number
   /** 最近一次对齐的待决策事项明细；null = 尚未对齐 */
   items: DecisionAlertItem[] | null
   /** 明细拉取失败：下一轮即使计数未变也补拉 */
@@ -46,12 +44,11 @@ export interface DecisionAlertModel {
 }
 
 export const INITIAL_DECISION_ALERT_MODEL: DecisionAlertModel = {
-  openCount: 0, failedCount: 0, items: null, needsItems: false, primed: false, waitingDays: null,
+  openCount: 0, items: null, needsItems: false, primed: false, waitingDays: null,
 }
 
 export type DecisionAlertEvent =
   | { type: 'new-open'; latest: DecisionAlertItem; count: number }
-  | { type: 'new-failed'; count: number; at: number }
   | { type: 'stale'; openCount: number; days: number; oldestId: string; at: number }
 
 /** 提醒文案；toast 与系统通知共用，保证两条通道对同一事件的说法一致 */
@@ -63,11 +60,6 @@ export interface DecisionAlertContent {
   /** 打开决策弹窗时定位到的事项；null = 只打开弹窗 */
   focusId: string | null
 }
-
-export const failedCountOf = (summary: DecisionSummary) => summary.unknownCount + summary.failedCount
-
-export const attentionCountOf = (model: Pick<DecisionAlertModel, 'openCount' | 'failedCount'>) =>
-  model.openCount + model.failedCount
 
 /** 本轮是否需要补拉待决策明细：有待决策事项，且从未对齐、计数变化或上次拉取失败 */
 export function needsOpenDecisionItems(model: DecisionAlertModel, summary: DecisionSummary): boolean {
@@ -104,7 +96,6 @@ export function reduceDecisionAlerts(
   items: DecisionAlertItem[] | null,
   now: number,
 ): { model: DecisionAlertModel; events: DecisionAlertEvent[] } {
-  const failedCount = failedCountOf(summary)
   const events: DecisionAlertEvent[] = []
   let nextItems = prev.items
   let needsItems = prev.needsItems
@@ -123,7 +114,6 @@ export function reduceDecisionAlerts(
     const latest = [...added].sort((a, b) => b.createdAt.localeCompare(a.createdAt) || b.id.localeCompare(a.id))[0]
     events.push({ type: 'new-open', latest, count: added.length })
   }
-  if (prev.primed && failedCount > prev.failedCount) events.push({ type: 'new-failed', count: failedCount - prev.failedCount, at: now })
 
   const oldest = oldestOpenItem(nextItems)
   const waitingDays = oldest ? waitingDaysOf(oldest.createdAt, now) : null
@@ -134,7 +124,6 @@ export function reduceDecisionAlerts(
   return {
     model: {
       openCount: summary.openCount,
-      failedCount,
       items: nextItems,
       needsItems,
       primed: true,
@@ -167,18 +156,9 @@ export function decisionAlertContent(event: DecisionAlertEvent): DecisionAlertCo
       focusId: event.latest.id,
     }
   }
-  if (event.type === 'new-failed') {
-    return {
-      title: '超级助手：决策处理结果需确认',
-      body: `${event.count} 项决策的写回失败或结果未知`,
-      // 失败没有稳定标识：按小时分桶，多标签页同一时段只留一条
-      tag: `openontology-decision-failed-${Math.floor(event.at / HOUR_MS)}`,
-      focusId: null,
-    }
-  }
   return {
     title: '超级助手：决策事项长期未处理',
-    body: `${event.openCount} 项决策已等待 ${event.days} 天，请及时处理或标记「已人工处理」`,
+    body: `${event.openCount} 项决策已等待 ${event.days} 天，请查看待办事项。`,
     tag: `openontology-decision-stale-${event.days}`,
     focusId: event.oldestId,
   }

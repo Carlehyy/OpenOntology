@@ -2,7 +2,7 @@ import { useEffect, useState } from 'react'
 import { Bell, BellOff, ListChecks } from 'lucide-react'
 import { toast } from 'sonner'
 import { setDecisionAlertsMuted, useDecisionAlertStore } from '../decisionAlerts'
-import { attentionCountOf, waitingLabel } from '../decisionAlertModel'
+import { waitingLabel } from '../decisionAlertModel'
 import { desktopNotifyPermission, requestDesktopNotifyPermission } from '../desktopNotify'
 
 const MINUTE_MS = 60_000
@@ -57,13 +57,10 @@ function CountBadge({ value, ping = false, testId }: { value: number; ping?: boo
 }
 
 /**
- * 聊天区右上角的待决策提醒卡片：悬浮在消息区之上、不随消息滚动，处理完即消失。
- * 只统计「需要你处理」的事项（待决策 + 失败/未知），数据来自全局提醒状态
- * （见 decisionAlerts.ts），点击走页面既有的 openDecisionItems 打开决策弹窗。
+ * 聊天区右上角的待决策提醒卡片：只显示需要用户决定的事项，待办清零时消失。
  */
 export function PendingDecisionCard({ onOpen }: { onOpen: () => void }) {
   const openCount = useDecisionAlertStore(state => state.openCount)
-  const failedCount = useDecisionAlertStore(state => state.failedCount)
   const pulseUntil = useDecisionAlertStore(state => state.pulseUntil)
   const muted = useDecisionAlertStore(state => state.muted)
   const items = useDecisionAlertStore(state => state.items)
@@ -101,12 +98,12 @@ export function PendingDecisionCard({ onOpen }: { onOpen: () => void }) {
     toast.info('浏览器已阻止本站通知', { description: '请在地址栏站点设置中把「通知」改为允许，然后刷新页面。' })
   }
 
-  if (attentionCountOf({ openCount, failedCount }) === 0) return null
+  if (openCount === 0) return null
   const notify: NotifyState | 'unsupported' = permission === 'unsupported' ? 'unsupported'
     : permission === 'granted' ? (muted ? 'muted' : 'granted')
     : permission
   const waiting = waitingLabel(items, now)
-  const overview = `待决策 ${openCount} 项${failedCount ? `，需关注 ${failedCount} 项` : ''}`
+  const overview = `待决策 ${openCount} 项`
   const BellIcon = notify === 'muted' || notify === 'denied' ? BellOff : Bell
 
   // 外层实色卡片底承托内层浅底：深色主题下 --color-warning-bg 为半透明，直接叠在消息文字上会透底
@@ -125,19 +122,8 @@ export function PendingDecisionCard({ onOpen }: { onOpen: () => void }) {
           className={`flex min-w-0 items-center gap-1.5 rounded-full py-1.5 pl-2.5 text-xs font-medium text-[var(--color-warning)] transition-colors ${HOVER_TINT} ${FOCUS_RING} ${notify === 'unsupported' ? 'pr-3' : 'pr-2.5'}`}
         >
           <ListChecks size={14} className="shrink-0" aria-hidden="true" />
-          {openCount > 0 && (
-            <>
-              <span className="shrink-0">待决策</span>
-              <CountBadge value={openCount} ping={pulsing} testId="super-assistant-pending-decisions-count" />
-            </>
-          )}
-          {failedCount > 0 && (
-            <>
-              {openCount > 0 && <span aria-hidden="true" className="shrink-0 opacity-50">·</span>}
-              <span className="shrink-0">需关注</span>
-              <CountBadge value={failedCount} testId="super-assistant-pending-decisions-failed" />
-            </>
-          )}
+          <span className="shrink-0">待决策</span>
+          <CountBadge value={openCount} ping={pulsing} testId="super-assistant-pending-decisions-count" />
           {waiting && (
             <span data-testid="super-assistant-pending-decisions-waiting" className="hidden min-w-0 truncate opacity-80 sm:inline">· 已等待 {waiting}</span>
           )}

@@ -5,7 +5,6 @@ import type { DecisionItem, DecisionSummary } from '../../../api/autoloop.ts'
 import {
   DAY_MS,
   INITIAL_DECISION_ALERT_MODEL,
-  attentionCountOf,
   baseDocumentTitle,
   decisionAlertContent,
   decisionAlertPrefsKey,
@@ -98,21 +97,36 @@ describe('reduceDecisionAlerts', () => {
     assert.deepEqual(withoutItems.events, [])
   })
 
-  it('失败/未知计数上升产生 new-failed，下降与持平不产生', () => {
-    const prev = primed([])
-    const risen = reduceDecisionAlerts(prev, summary({ failedCount: 1, unknownCount: 1 }), null, NOW)
-    assert.deepEqual(risen.events, [{ type: 'new-failed', count: 2, at: NOW }])
-    const held = reduceDecisionAlerts(risen.model, summary({ failedCount: 2 }), null, NOW + MINUTE)
-    assert.deepEqual(held.events, [])
-    const fallen = reduceDecisionAlerts(held.model, summary({ failedCount: 1 }), null, NOW + MINUTE)
-    assert.deepEqual(fallen.events, [])
-    const again = reduceDecisionAlerts(fallen.model, summary({ failedCount: 3 }), null, NOW + 2 * MINUTE)
-    assert.deepEqual(again.events, [{ type: 'new-failed', count: 2, at: NOW + 2 * MINUTE }])
+  it('失败/未知等非待决策计数不驱动提醒：待决策计数不变且不产生任何事件', () => {
+    const prev = primed([item('a', hoursAgo(3))])
+    const { model, events } = reduceDecisionAlerts(prev, summary({ openCount: 1, failedCount: 3, unknownCount: 2 }), null, NOW + MINUTE)
+    assert.equal(model.openCount, 1)
+    assert.deepEqual(events, [])
+    // 提醒状态只保留待决策计数：失败/未知不再进入模型
+    assert.equal('failedCount' in model, false)
   })
 
-  it('首次观测时的失败数不产生事件', () => {
-    const { events } = reduceDecisionAlerts(INITIAL_DECISION_ALERT_MODEL, summary({ unknownCount: 2 }), null, NOW)
+  it('待决策事项转为非待决策后计数归零：明细清空、等待天数回落且不产生失败类事件', () => {
+    const prev = primed([item('a', hoursAgo(3))])
+    const { model, events } = reduceDecisionAlerts(prev, summary({ openCount: 0, failedCount: 1 }), null, NOW + MINUTE)
+    assert.equal(model.openCount, 0)
+    assert.deepEqual(model.items, [])
+    assert.equal(model.waitingDays, null)
     assert.deepEqual(events, [])
+  })
+
+  it('部分事项转为非待决策：剩余待决策事项不误报新到达', () => {
+    const prev = primed([item('a', hoursAgo(3)), item('b', hoursAgo(1))])
+    const { model, events } = reduceDecisionAlerts(prev, summary({ openCount: 1, failedCount: 1 }), [item('b', hoursAgo(1))], NOW + MINUTE)
+    assert.equal(model.openCount, 1)
+    assert.deepEqual(model.items?.map(entry => entry.id), ['b'])
+    assert.deepEqual(events, [])
+  })
+
+  it('首次观测时的失败/未知计数不产生事件，也不影响待决策基线', () => {
+    const { model, events } = reduceDecisionAlerts(INITIAL_DECISION_ALERT_MODEL, summary({ unknownCount: 2, failedCount: 1 }), null, NOW)
+    assert.deepEqual(events, [])
+    assert.equal(model.openCount, 0)
   })
 
   it('等待天数进位时产生 stale 并定位到最老事项；同一天内重复观测不重复提醒', () => {
@@ -178,7 +192,7 @@ describe('reduceDecisionAlerts', () => {
   it('处理中(pending_dispatch/sending)不计入需要处理的事项', () => {
     const prev = primed([])
     const { model } = reduceDecisionAlerts(prev, summary({ openCount: 1, pendingDispatchCount: 2, sendingCount: 1 }), null, NOW)
-    assert.equal(attentionCountOf(model), 1)
+    assert.equal(model.openCount, 1)
   })
 })
 
@@ -242,23 +256,12 @@ describe('decisionAlertContent', () => {
     assert.equal(multiple.focusId, 'd-9')
   })
 
-  it('写回失败/未知：按小时分桶的标签让多标签页同一时段只留一条通知，且不定位单项', () => {
-    const first = decisionAlertContent({ type: 'new-failed', count: 2, at: NOW })
-    assert.equal(first.title, '超级助手：决策处理结果需确认')
-    assert.equal(first.body, '2 项决策的写回失败或结果未知')
-    assert.equal(first.focusId, null)
-    assert.equal(first.tag, decisionAlertContent({ type: 'new-failed', count: 1, at: NOW + 30 * MINUTE }).tag)
-    assert.notEqual(first.tag, decisionAlertContent({ type: 'new-failed', count: 2, at: NOW + 61 * MINUTE }).tag)
-  })
-
-  it('长期未处理：给出天数并定位到最老事项', () => {
+  it('长期未处理：给出天数并指向待办清单，且定位到最老事项', () => {
     const stale = decisionAlertContent({ type: 'stale', openCount: 2, days: 4, oldestId: 'old', at: NOW })
-    assert.deepEqual(stale, {
-      title: '超级助手：决策事项长期未处理',
-      body: '2 项决策已等待 4 天，请及时处理或标记「已人工处理」',
-      tag: 'openontology-decision-stale-4',
-      focusId: 'old',
-    })
+    assert.equal(stale.title, '超级助手：决策事项长期未处理')
+    assert.equal(stale.body, '2 项决策已等待 4 天，请查看待办事项。')
+    assert.equal(stale.tag, 'openontology-decision-stale-4')
+    assert.equal(stale.focusId, 'old')
   })
 })
 
