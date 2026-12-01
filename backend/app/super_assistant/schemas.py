@@ -700,6 +700,79 @@ class MulticaProfilesOut(BaseModel):
     effective: MulticaConfigOut | None = None
 
 
+class MulticaTaskCardOut(BaseModel):
+    # 任务卡片（列表项 / 详情 / 子任务共用）：只放行上游 IssueResponse 的
+    # 安全展示字段，不透出原始 JSON。id 为上游不可变 UUID。
+    id: str
+    identifier: str
+    title: str
+    # 上游状态 key（内建 backlog/todo/in_progress/in_review/blocked/done/
+    # cancelled，或工作区自定义 key）
+    status: str
+    priority: str | None = None
+    # 自定义状态的显示名；内建状态上游留空，前端按 key 本地化
+    status_name: str | None = None
+    # 指派对象与项目：id 非空即"已指派 / 已归属"；名称解析失败时 *_name 为
+    # null，前端不得据此显示"未指派"
+    assignee_id: str | None = None
+    # member | agent | squad
+    assignee_type: str | None = None
+    assignee_name: str | None = None
+    project_id: str | None = None
+    project_name: str | None = None
+    due_date: str | None = None
+    updated_at: str | None = None
+
+
+class MulticaTaskDetailOut(MulticaTaskCardOut):
+    description: str | None = None
+    children: list[MulticaTaskCardOut] = Field(default_factory=list)
+    # 仅当上游显式给出、且与已保存的 Web origin 同源并通过既有 URL 安全
+    # 校验时非空；不按 identifier 猜测拼装任务深链。
+    web_url: str | None = None
+    start_date: str | None = None
+    created_at: str | None = None
+    labels: list[str] = Field(default_factory=list)
+    # 来源已知的安全核心属性
+    number: int | None = None
+    status_category: str | None = None
+    parent_issue_id: str | None = None
+    last_activity_at: str | None = None
+
+
+class MulticaTaskPageOut(BaseModel):
+    # GET /multica/tasks：偏移分页一页；next_offset 为 null 表示已到末页
+    items: list[MulticaTaskCardOut] = Field(default_factory=list)
+    total: int
+    next_offset: int | None
+
+
+class MulticaTaskCommentOut(BaseModel):
+    id: str
+    author_name: str | None = None
+    # member | agent | ...
+    author_type: str | None = None
+    content: str
+    created_at: str | None = None
+    parent_id: str | None = None
+
+
+class MulticaTaskCommentsOut(BaseModel):
+    # GET /multica/tasks/{id}/comments：原生评论一页。next_before /
+    # next_before_id 是上游 RFC3339Nano 复合游标，对前端不透明、原样回传；
+    # truncated=true 表示上游防御性截断，没有更早的页。
+    items: list[MulticaTaskCommentOut] = Field(default_factory=list)
+    next_before: str | None
+    next_before_id: str | None
+    truncated: bool
+
+
+class MulticaTaskErrorOut(BaseModel):
+    # 任务中心读路径的错误体：{code, message}，不含上游原文与凭据
+    code: str
+    message: str
+
+
 class MemoryCreate(BaseModel):
     content: str = Field(min_length=1, max_length=50_000)
     zone: str = Field(default="general", min_length=1, max_length=50)

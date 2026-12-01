@@ -2,7 +2,7 @@ import { useEffect, useState } from 'react'
 import { Link, useNavigate } from 'react-router-dom'
 import { useQuery } from '@tanstack/react-query'
 import {
-  Archive, ArchiveRestore, Bell, Brain, ChevronRight, Download, History, Inbox, LayoutDashboard,
+  Archive, ArchiveRestore, Bell, Brain, ChevronRight, Download, History, Inbox, Kanban, LayoutDashboard,
   LogOut, Megaphone, Mic, Network, Pencil, Plug, Plus, Route, Search, Sparkles, Trash2, Wrench, X,
 } from 'lucide-react'
 
@@ -39,6 +39,8 @@ interface WorkbenchSidebarProps {
   onSetArchived: (id: string, archived: boolean) => void
   onOpenSearch: () => void
   onOpenRuleRouting: () => void
+  /** 打开任务中心（只读 Multica 看板；与规则路由同受 super_assistant 菜单授权） */
+  onOpenTasks: () => void
   /** 打开消息通知弹窗（仅 admin 入口可见） */
   onOpenNotifications: () => void
   /** 会话行右键「重命名会话」：打开行级重命名弹窗 */
@@ -187,6 +189,7 @@ export default function WorkbenchSidebar({
   onSetArchived,
   onOpenSearch,
   onOpenRuleRouting,
+  onOpenTasks,
   onOpenNotifications,
   onRename,
   onExport,
@@ -318,6 +321,9 @@ export default function WorkbenchSidebar({
         )}
         {hasMenuAccess(user, 'super_assistant') && <button type="button" onClick={() => { onOpenRuleRouting(); onCloseMobile() }} className={actionItemClass} data-workbench-rule-routing>
           <Route size={16} className="shrink-0" /> 规则路由
+        </button>}
+        {hasMenuAccess(user, 'super_assistant') && <button type="button" onClick={() => { onOpenTasks(); onCloseMobile() }} className={actionItemClass} data-workbench-tasks>
+          <Kanban size={16} className="shrink-0" /> 任务中心
         </button>}
         {/* 任务实例、能力拓展与定时任务入口已移出工作台功能区（2026-11 确认）：
             任务实例弹窗仍由「定时任务」记录的「查看实例」触发链打开，能力拓展入口

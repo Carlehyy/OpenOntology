@@ -6,7 +6,9 @@ multica 官方 CLI/API 约定一致：PAT Bearer + 工作区级 X-Workspace-ID�
 """
 from __future__ import annotations
 
+import re
 from dataclasses import dataclass
+from datetime import datetime
 from typing import Any
 from urllib.parse import quote, unquote, urlsplit
 from uuid import UUID
@@ -140,6 +142,7 @@ def _call(
     payload: dict[str, Any] | None = None,
     allow_empty: bool = False,
     include_headers: bool = False,
+    timeout: float = _TIMEOUT_SECONDS,
 ) -> Any:
     url = f"{normalize_base_url(base_url)}{path}"
     cleaned_params = {
@@ -151,7 +154,7 @@ def _call(
     try:
         response = _request(
             method, url, headers=_headers(token, workspace_id),
-            params=cleaned_params, json=payload, timeout=_TIMEOUT_SECONDS,
+            params=cleaned_params, json=payload, timeout=timeout,
             # Redirects must not forward the owner's PAT to another host.
             follow_redirects=False,
         )
@@ -531,13 +534,13 @@ def create_comment(
     return MulticaCommentResult(str(data["id"]), data, "confirmed" if delivered else "unknown", evidence)
 
 
-def verified_issue_url(base_url: str, issue: dict[str, Any]) -> str | None:
-    """Only return a same-origin Issue URL explicitly supplied by the API.
+def _supplied_issue_url(origin: str, issue: dict[str, Any]) -> str | None:
+    """Return an Issue URL the API supplied for exactly this Issue at ``origin``.
 
-    No deployment-verified synthesis pattern is configured, so an identifier
-    alone deliberately produces no URL. Untrusted bodies are not a URL source.
+    ``origin`` must already be validated by the caller. Untrusted bodies are not
+    a URL source beyond the three explicit link fields checked here.
     """
-    base = urlsplit(normalize_base_url(base_url))
+    base = urlsplit(origin)
     identities = {str(issue[key]) for key in ("id", "identifier") if issue.get(key)}
     for key in ("url", "web_url", "html_url"):
         candidate = issue.get(key)
@@ -563,6 +566,221 @@ def verified_issue_url(base_url: str, issue: dict[str, Any]) -> str | None:
             continue
         return candidate
     return None
+
+
+def verified_issue_url(base_url: str, issue: dict[str, Any]) -> str | None:
+    """Only return a same-origin Issue URL explicitly supplied by the API.
+
+    No deployment-verified synthesis pattern is configured, so an identifier
+    alone deliberately produces no URL. Untrusted bodies are not a URL source.
+    """
+    return _supplied_issue_url(normalize_base_url(base_url), issue)
+
+
+def verified_issue_web_url(
+    web_url: str | None, issue: dict[str, Any], *, workspace_slug: str | None, token: str = "",
+) -> str | None:
+    """A task deep link only when every part of it is verified.
+
+    Same origin/path/identity policy as ``verified_issue_url``, anchored to the
+    saved explicit Web origin. Additionally the route's workspace slug must
+    equal ``workspace_slug`` (the bound workspace's own slug) and the URL must
+    not carry the PAT. Anything unproven yields None; no link is synthesized.
+    """
+    if not workspace_slug or not (web_url or "").strip():
+        return None
+    try:
+        origin = clean_web_url(web_url)
+    except MulticaClientError:
+        # An unusable saved origin can anchor nothing; it never fails the read.
+        return None
+    candidate = _supplied_issue_url(origin, issue)
+    if candidate is None or (token and token in candidate):
+        return None
+    try:
+        slug = unquote(urlsplit(candidate).path, errors="strict").lstrip("/").split("/", 1)[0]
+    except UnicodeDecodeError:
+        return None
+    # A same-origin URL into another workspace's area is not this task's page.
+    return candidate if slug == workspace_slug else None
+
+
+# ---------------------------------------------------------------------------
+# Task center read paths (pinned upstream cb190810): one bounded page per call
+# ---------------------------------------------------------------------------
+
+
+def _object_rows(data: Any, key: str | None) -> list[dict[str, Any]]:
+    """Accept a bare array or ``{key: [...]}`` and keep only object rows."""
+    rows = data if isinstance(data, list) else (
+        data.get(key) if isinstance(data, dict) and key else None)
+    if not isinstance(rows, list):
+        return []
+    return [item for item in rows if isinstance(item, dict)]
+
+
+def list_issue_page(
+    base_url: str,
+    token: str,
+    workspace_id: str,
+    *,
+    status: str | None = None,
+    offset: int = 0,
+    limit: int = 25,
+) -> tuple[list[dict[str, Any]], int]:
+    """Read one ``created_at DESC, id DESC`` window with the filtered total.
+
+    The pinned list handler caps ``limit`` at 100 server-side and matches
+    ``status`` as an exact key. Offset pages carry no snapshot token.
+    """
+    params = {"offset": str(offset), "limit": str(limit), "sort": "created_at", "direction": "desc"}
+    if status:
+        params["status"] = status
+    data = _call("GET", base_url, token, "/api/issues", workspace_id=workspace_id, params=params)
+    total = data.get("total") if isinstance(data, dict) else None
+    if (not isinstance(data, dict) or not isinstance(data.get("issues"), list)
+            or isinstance(total, bool) or not isinstance(total, int) or total < 0):
+        raise MulticaRequestError("multica 任务列表响应缺少 issues/total", outcome="failed")
+    return _object_rows(data, "issues"), total
+
+
+def list_issue_children(
+    base_url: str, token: str, workspace_id: str, issue_id: str,
+) -> list[dict[str, Any]]:
+    """Read the direct sub-issues of one Issue (``{issues: [...]}``)."""
+    data = _call("GET", base_url, token, f"{_issue_path(str(issue_id))}/children",
+                 workspace_id=workspace_id)
+    if not isinstance(data, dict) or not isinstance(data.get("issues"), list):
+        raise MulticaRequestError("multica 子任务响应缺少 issues", outcome="failed")
+    return _object_rows(data, "issues")
+
+
+@dataclass(frozen=True)
+class MulticaCommentPage:
+    items: list[dict[str, Any]]
+    # Opaque RFC3339Nano cursor and its companion ID; both None on the last page
+    # or when the server's defensive cap truncated the thread.
+    next_before: str | None = None
+    next_before_id: str | None = None
+    truncated: bool = False
+
+
+# A comment cursor is an RFC3339Nano timestamp plus a canonical UUID. The
+# gateway never re-encodes either, but both are pinned to this exact shape so
+# a header or a parameter can never carry arbitrary text such as the PAT.
+RFC3339_NANO_PATTERN = r"^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d{1,9})?(?:Z|[+-]\d{2}:\d{2})$"
+UUID_PATTERN = r"^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$"
+_RFC3339_NANO = re.compile(RFC3339_NANO_PATTERN)
+_CANONICAL_UUID = re.compile(UUID_PATTERN)
+
+
+def valid_cursor(
+    before: str | None, before_id: str | None, *, token: str = "",
+) -> tuple[str | None, str | None]:
+    """The cursor pair only when it is a real RFC3339Nano time and a UUID."""
+    if not before or not before_id:
+        return None, None
+    if not _RFC3339_NANO.fullmatch(before) or not _CANONICAL_UUID.fullmatch(before_id):
+        return None, None
+    try:
+        datetime.fromisoformat(before)
+    except ValueError:
+        return None, None
+    if token and (token in before or token in before_id):
+        return None, None
+    return before, before_id
+
+
+def list_recent_comments(
+    base_url: str,
+    token: str,
+    workspace_id: str,
+    issue_id: str,
+    *,
+    before: str | None = None,
+    before_id: str | None = None,
+    recent: int = 25,
+) -> MulticaCommentPage:
+    """Read one bounded window of native comments for one Issue.
+
+    The pinned contract requires the composite cursor to be paired and to ride
+    along with ``recent``. Next-page cursors arrive only as headers, which stay
+    out of the JSON body. No folding or summary projection is requested.
+    """
+    if bool(before) != bool(before_id):
+        raise MulticaClientError("multica 评论游标必须成对提供")
+    params = {"recent": str(recent)}
+    if before and before_id:
+        params.update(before=before, before_id=before_id)
+    data, headers = _call("GET", base_url, token, f"{_issue_path(str(issue_id))}/comments",
+                          workspace_id=workspace_id, params=params, include_headers=True)
+    if not isinstance(data, list):
+        raise MulticaRequestError("multica 评论响应不是数组", outcome="failed")
+    truncated = headers.get("x-comments-truncated", "").lower() == "true"
+    next_before, next_before_id = (None, None) if truncated else valid_cursor(
+        headers.get("x-multica-next-before"), headers.get("x-multica-next-before-id"), token=token,
+    )
+    return MulticaCommentPage(_object_rows(data, None), next_before, next_before_id, truncated)
+
+
+# Optional name enrichment. Every read below takes a short ``timeout`` so a
+# decoration call never waits out the default budget of a required read.
+
+
+def _directory(
+    base_url: str, token: str, workspace_id: str, path: str, key: str, timeout: float,
+) -> list[dict[str, Any]]:
+    return _object_rows(
+        _call("GET", base_url, token, path, workspace_id=workspace_id, timeout=timeout), key,
+    )
+
+
+def list_agent_directory(
+    base_url: str, token: str, workspace_id: str, *, timeout: float = _TIMEOUT_SECONDS,
+) -> list[dict[str, Any]]:
+    """Workspace agents (``id`` / ``name``) for display-name resolution."""
+    return _directory(base_url, token, workspace_id, "/api/agents", "agents", timeout)
+
+
+def list_workspace_members(
+    base_url: str, token: str, workspace_id: str, *, timeout: float = _TIMEOUT_SECONDS,
+) -> list[dict[str, Any]]:
+    """Workspace members (``user_id`` / ``name``)."""
+    path = f"/api/workspaces/{quote(str(workspace_id), safe='')}/members"
+    return _directory(base_url, token, workspace_id, path, "members", timeout)
+
+
+def list_squads(
+    base_url: str, token: str, workspace_id: str, *, timeout: float = _TIMEOUT_SECONDS,
+) -> list[dict[str, Any]]:
+    """Workspace squads (``id`` / ``name``)."""
+    return _directory(base_url, token, workspace_id, "/api/squads", "squads", timeout)
+
+
+def lookup_workspace_slug(
+    base_url: str, token: str, workspace_id: str, *, timeout: float = _TIMEOUT_SECONDS,
+) -> str | None:
+    """Slug of exactly ``workspace_id`` among the workspaces this credential sees."""
+    rows = _object_rows(
+        _call("GET", base_url, token, "/api/workspaces", timeout=timeout), "workspaces",
+    )
+    return next((str(row["slug"]) for row in rows
+                 if row.get("id") == workspace_id and row.get("slug")), None)
+
+
+def get_project(
+    base_url: str, token: str, workspace_id: str, project_id: str, *,
+    timeout: float = _TIMEOUT_SECONDS,
+) -> dict[str, Any]:
+    """Read one project (``id`` / ``title``) inside the workspace.
+
+    The pinned collection route hides archived projects by default and pages,
+    so a per-id read is the exact way to name a project. A project this
+    credential cannot see answers 404 like a missing one.
+    """
+    data = _call("GET", base_url, token, f"/api/projects/{quote(str(project_id), safe='')}",
+                 workspace_id=workspace_id, timeout=timeout)
+    return data if isinstance(data, dict) else {}
 
 
 def cancel_task(

@@ -1,5 +1,6 @@
 import { useCallback, useEffect, useEffectEvent, useLayoutEffect, useMemo, useRef, useState, type ElementRef } from 'react'
 import { useLocation, useNavigate, useSearchParams } from 'react-router-dom'
+import { useQueryClient } from '@tanstack/react-query'
 import { Sender } from '@ant-design/x'
 import { ConfigProvider, theme as antdTheme } from 'antd'
 import {
@@ -34,6 +35,10 @@ import QuickInputsDialog from './components/QuickInputsDialog'
 import ConversationSummaryDialog from './components/ConversationSummaryDialog'
 import RuleRoutingDialog from './components/RuleRoutingDialog'
 import { ruleRoutingLocation, sameRuleRoutingLocation, writeRuleRoutingLocation, type GuardRoutingNavigation, type RuleRoutingLocation } from './ruleRoutingLocation'
+import {
+  MULTICA_TASKS_QUERY_KEY, TASKS_BOARD_LOCATION, multicaTasksLocation, sameMulticaTasksLocation,
+  writeMulticaTasksLocation, type MulticaTasksLocation,
+} from './multicaTaskModel'
 import DecisionItemsDialog from './components/DecisionItemsDialog'
 import type { AutoLoopRuleCreate } from '@/api/autoloop'
 import { createDecisionSession } from './components/autoloopLogic'
@@ -66,6 +71,7 @@ import NotificationsDialog from './components/NotificationsDialog'
 import ScheduledTasksDialog from './components/ScheduledTasksDialog'
 import TaskInstancesDialog from './components/TaskInstancesDialog'
 import IntegrationsDialog from './components/IntegrationsDialog'
+import MulticaTasksDialog from './components/MulticaTasksDialog'
 import WorkbenchSidebar from './components/WorkbenchSidebar'
 import KernelRunTaskCard from './components/KernelRunTaskCard'
 import KernelRunList from './components/KernelRunList'
@@ -133,9 +139,19 @@ function formatFileSize(size: number): string {
   return `${(size / 1024 / 1024).toFixed(1)} MB`
 }
 
+/** 弹窗关闭后的焦点回归（规则路由/任务中心共用）：同页交接后还有其它弹层打开时不抢焦点；
+ *  优先回到打开它的入口，窄屏入口位于已收起的抽屉时改落顶栏导航按钮，否则落桌面端对应入口 */
+function focusDialogOpener(opener: HTMLElement | null, desktopEntry: string) {
+  if (document.querySelector('[role="dialog"][data-state="open"]')) return
+  const narrow = window.matchMedia('(max-width: 767px)').matches
+  if (opener?.isConnected && opener !== document.body && !(narrow && opener.closest('aside'))) opener.focus()
+  else document.querySelector<HTMLElement>(narrow ? '[aria-label="打开工作台导航"]' : desktopEntry)?.focus()
+}
+
 export default function SuperAssistantPage() {
   const dark = useThemeStore(state => state.theme === 'dark')
   const navigate = useNavigate()
+  const queryClient = useQueryClient()
   const user = useAuthStore(state => state.user)
   const { key: navigationKey } = useLocation()
   const [searchParams, setSearchParams] = useSearchParams()
@@ -203,6 +219,11 @@ export default function SuperAssistantPage() {
   const routingNavigationPending = !!routingView && !sameRuleRoutingLocation(routingView, requestedRoutingView)
   const routingNavigationGuard = useRef<GuardRoutingNavigation | null>(null)
   const routingOpener = useRef<HTMLElement | null>(null)
+  // 任务中心（只读 Multica 看板）与规则路由/决策事项同属地址栏驱动的互斥弹层：同一时刻只开一个
+  // （地址栏同时带有规则路由/决策参数时它们优先）；脏规则草稿下改走任务中心深链同样要经过放弃确认
+  const requestedTasksView = canUseAutoLoop && !requestedRoutingView && !decisionRequested ? multicaTasksLocation(searchParams) : null
+  const [tasksView, setTasksView] = useState(requestedTasksView)
+  const tasksOpener = useRef<HTMLElement | null>(null)
   const [decisionsOpen, setDecisionsOpen] = useState(decisionRequested)
   const [ruleDraft, setRuleDraft] = useState<{ owner: string | undefined; value: AutoLoopRuleCreate } | null>(null)
   const [decisionSession, setDecisionSession] = useState(createDecisionSession)
@@ -217,15 +238,18 @@ export default function SuperAssistantPage() {
       if (!sameRuleRoutingLocation(routingView, requestedRoutingView)) setRoutingView(requestedRoutingView)
       if (!requestedRoutingView) setRuleDraft(null)
       setDecisionsOpen(decisionRequested)
-      if (requestedRoutingView || decisionRequested) setScheduledOpen(false)
+      if (!sameMulticaTasksLocation(tasksView, requestedTasksView)) setTasksView(requestedTasksView)
+      if (requestedRoutingView || decisionRequested || requestedTasksView) setScheduledOpen(false)
       else if (scheduleId) setScheduledOpen(true)
     }
     // Keep the current dialog mounted while a same-page link asks to leave a draft.
     if (canUseAutoLoop && routingView && routingNavigationPending && routingNavigationGuard.current) {
       routingNavigationGuard.current(adopt, () => setSearchParams(previous => {
+        // 留在规则路由：地址栏还原为当前规则路由位置，提醒落点（决策/任务中心）参数不残留——
+        // 否则 adopt 会把任务中心叠在规则路由之上
         const next = writeRuleRoutingLocation(previous, routingView)
         next.delete('decision'); next.delete('decisions')
-        return next
+        return writeMulticaTasksLocation(next, null)
       }, { replace: true }))
     } else adopt()
   })
@@ -238,7 +262,7 @@ export default function SuperAssistantPage() {
     setSearchParams(previous => {
       const next = writeRuleRoutingLocation(previous, view)
       next.delete('decision'); next.delete('decisions')
-      return next
+      return writeMulticaTasksLocation(next, null)
     }, { replace: true })
   }
   function closeRoutingView() {
@@ -246,7 +270,7 @@ export default function SuperAssistantPage() {
     setSearchParams(previous => {
       const next = writeRuleRoutingLocation(previous, null)
       next.delete('schedule'); next.delete('scheduleRun')
-      return next
+      return writeMulticaTasksLocation(next, null)
     }, { replace: true })
   }
   const openDecisionItems = (id?: string) => {
@@ -257,8 +281,24 @@ export default function SuperAssistantPage() {
       next.delete('decision'); next.delete('decisions'); next.delete('schedule'); next.delete('scheduleRun')
       if (id) next.set('decision', id)
       else next.set('decisions', '1')
+      return writeMulticaTasksLocation(next, null)
+    }, { replace: true })
+  }
+  // 任务中心：位置写入地址栏（与其余查询参数并存，关闭时整组清除，不新增历史记录）；
+  // 看板/详情切换只经此函数——规则路由若带脏草稿，由上方同步 effect 走放弃确认
+  const openTasksView = (location: MulticaTasksLocation = TASKS_BOARD_LOCATION) => {
+    if (!canUseAutoLoop) return
+    if (!tasksView && document.activeElement instanceof HTMLElement) tasksOpener.current = document.activeElement
+    setScheduledOpen(false)
+    setSearchParams(previous => {
+      const next = writeMulticaTasksLocation(previous, location)
+      next.delete('ruleRouting'); next.delete('ruleRoutingTab'); next.delete('autoloopEvent')
+      next.delete('decision'); next.delete('decisions')
       return next
     }, { replace: true })
+  }
+  const closeTasksView = () => {
+    setSearchParams(previous => writeMulticaTasksLocation(previous, null), { replace: true })
   }
   const openAutoLoopEvent = (id: string) => openRoutingView({ tab: 'events', eventId: id, scheduledTaskId: scheduleId, scheduledRunId: scheduleRunId })
   const fillRuleDraft = (value: AutoLoopRuleCreate) => {
@@ -347,6 +387,13 @@ export default function SuperAssistantPage() {
     } catch { /* 非关键配置，静默降级为无命令提示 */ }
   }, [])
   useEffect(() => { void refreshMulticaConfig() }, [refreshMulticaConfig])
+  /** 能力拓展保存/激活/删除 Multica 配置后的同页回调：除刷新命令目录外，取消并丢弃任务中心的请求与缓存——
+   *  下次打开按届时生效的 profile 重新取数，切换前的任务不得经缓存回到界面 */
+  const handleIntegrationsSaved = useCallback(async () => {
+    void queryClient.cancelQueries({ queryKey: MULTICA_TASKS_QUERY_KEY })
+    queryClient.removeQueries({ queryKey: MULTICA_TASKS_QUERY_KEY })
+    await refreshMulticaConfig()
+  }, [queryClient, refreshMulticaConfig])
   /** 知识图谱入口配置：页面加载即取；失败时保留可重试入口，不在加载期打断工作台 */
   const refreshWeknora = useCallback(async (notifyFailure = false) => {
     setWeknoraLoading(true)
@@ -1624,6 +1671,7 @@ export default function SuperAssistantPage() {
         onSetArchived={(id, archived) => void setConversationArchived(id, archived)}
         onOpenSearch={() => setSearchOpen(true)}
         onOpenRuleRouting={() => openRoutingView({ tab: 'events', eventId: null, scheduledTaskId: null, scheduledRunId: null })}
+        onOpenTasks={() => openTasksView()}
         onOpenNotifications={() => setNotificationsOpen(true)}
         onRename={setRenamingConversation}
         onExport={item => void exportConversation(item)}
@@ -1646,11 +1694,11 @@ export default function SuperAssistantPage() {
       {integrationsOpen && (
         <IntegrationsDialog
           onClose={() => setIntegrationsOpen(false)}
-          onSaved={refreshMulticaConfig}
+          onSaved={handleIntegrationsSaved}
         />
       )}
       <ScheduledTasksDialog
-        open={scheduledOpen && !routingView && !decisionsOpen}
+        open={scheduledOpen && !routingView && !decisionsOpen && !tasksView}
         initialTaskId={scheduleId}
         initialRunId={scheduleRunId}
         onOpenAutoLoopEvent={openAutoLoopEvent}
@@ -1707,12 +1755,8 @@ export default function SuperAssistantPage() {
           onClose={closeRoutingView}
           onCloseAutoFocus={event => {
             event.preventDefault()
-            const opener = routingOpener.current
+            focusDialogOpener(routingOpener.current, '[data-workbench-rule-routing]')
             routingOpener.current = null
-            if (document.querySelector('[role="dialog"][data-state="open"]')) return
-            const narrow = window.matchMedia('(max-width: 767px)').matches
-            if (opener?.isConnected && opener !== document.body && !(narrow && opener.closest('aside'))) opener.focus()
-            else document.querySelector<HTMLElement>(narrow ? '[aria-label="打开工作台导航"]' : '[data-workbench-rule-routing]')?.focus()
           }}
         />
       )}
@@ -1722,6 +1766,24 @@ export default function SuperAssistantPage() {
         setDecisionsOpen(false)
         setSearchParams(previous => { const next = new URLSearchParams(previous); next.delete('decision'); next.delete('decisions'); return next }, { replace: true })
       }} />}
+      {/* 任务中心：地址栏 ?multicaTasks=1 驱动的只读弹层；按账号重建（切账号不留旧数据）。
+          「去配置」同页交接给能力拓展：任务中心先卸载再挂能力拓展，二者不叠层 */}
+      {canUseAutoLoop && tasksView && (
+        <MulticaTasksDialog
+          key={user?.id}
+          location={tasksView}
+          ownerId={user?.id ?? ''}
+          viewerIsAdmin={user?.role === 'admin'}
+          onLocationChange={openTasksView}
+          onClose={closeTasksView}
+          onCloseAutoFocus={event => {
+            event.preventDefault()
+            focusDialogOpener(tasksOpener.current, '[data-workbench-tasks]')
+            tasksOpener.current = null
+          }}
+          onOpenIntegrations={() => { setTasksView(null); setIntegrationsOpen(true); closeTasksView() }}
+        />
+      )}
       {/* 单一大卡：左聊天区 + 右助手配置面板同卡，内部 1px 分隔线 + 拖拽手柄相接；
           面板展开时聊天列让出 --config-w 宽度（面板本身绝对定位铺右缘），收起时整卡即聊天区 */}
       <section

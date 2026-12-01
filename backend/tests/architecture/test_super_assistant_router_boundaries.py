@@ -16,6 +16,7 @@ from app.super_assistant import (
     mcp_server_service,
     memory_service,
     multica_service,
+    multica_tasks,
     reflection_service,
     router as assistant_router,
     runtime,
@@ -353,6 +354,12 @@ DELEGATES = {
         "multica_service",
         "list_config_workspaces",
     ),
+    # 任务中心只读端点只挂在 multica.py 子路由（与多 profile 端点同约定，
+    # 不经 router.py 再导出）；签名稳定性由 tests/super_assistant/
+    # test_multica_tasks.py 守卫。
+    "list_multica_tasks": ("multica_tasks", "list_tasks"),
+    "get_multica_task": ("multica_tasks", "get_task"),
+    "list_multica_task_comments": ("multica_tasks", "list_task_comments"),
     "list_memories": ("memory_service", "list_memories"),
     "create_memory": ("memory_service", "create_memory"),
     "update_memory": ("memory_service", "update_memory"),
@@ -678,6 +685,7 @@ def test_super_assistant_services_do_not_import_http_router():
         mcp_server_service,
         memory_service,
         multica_service,
+        multica_tasks,
         reflection_service,
         search_service,
         skill_service,
@@ -765,6 +773,15 @@ def test_super_assistant_openapi_matches_pre_extraction_baseline():
     }
     assert {path: set(value) for path, value in all_paths.items()
             if path.startswith(f"{prefix}/weknora/mcp-")} == weknora_operations
+    # multica 任务中心只读（multica.py 子路由）固定为 3 条 GET 路径；它们
+    # 留在下方基线哈希内。
+    multica_task_operations = {
+        f"{prefix}/multica/tasks": {"get"},
+        f"{prefix}/multica/tasks/{{issue_id}}": {"get"},
+        f"{prefix}/multica/tasks/{{issue_id}}/comments": {"get"},
+    }
+    assert {path: set(value) for path, value in all_paths.items()
+            if path.startswith(f"{prefix}/multica/tasks")} == multica_task_operations
     paths = {
         path: value
         for path, value in all_paths.items()
@@ -844,8 +861,12 @@ def test_super_assistant_openapi_matches_pre_extraction_baseline():
     # /multica/entry 的 POST 与 /multica/sso/consume 的 GET（经 multica-gateway
     # 反代抵达，不挂平台守卫，一次性票据即凭证）共 2 个操作（2 条路径，
     # multica_entry.py 子路由）；profile 输出新增 sso_entry 标记。
-    assert len(paths) == 104
-    assert sum(len(item) for item in paths.values()) == 134
+    # multica 任务中心只读新增 /multica/tasks、/multica/tasks/{issue_id} 与
+    # /multica/tasks/{issue_id}/comments 各 1 个 GET 共 3 个操作（3 条路径，
+    # multica.py 子路由）。既有路由 OpenAPI 逐字节不变：剔除这 3 条路径后
+    # 的哈希仍为 0f780ab8…（104 条路径 / 134 个操作）。
+    assert len(paths) == 107
+    assert sum(len(item) for item in paths.values()) == 137
     assert hashlib.sha256(payload).hexdigest() == (
-        "0f780ab8e5fcc6c869e2fa2a2242d7d6bb5865806eb264d71de3db0615a5c2cf"
+        "971e6f6a915c46a7975bf08dc550c2b4ac47cc41311dc0d9abb16857ab03097e"
     )

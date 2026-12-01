@@ -667,6 +667,92 @@ export interface MulticaProfilePayload {
   enabled?: boolean
 }
 
+/** 任务中心看板的六个状态列（请求与展示顺序一致）；看板只读，不提供拖拽或写入 */
+export type MulticaTaskStatus = 'backlog' | 'todo' | 'in_progress' | 'in_review' | 'blocked' | 'done'
+
+/** 任务卡片（GET /super-assistant/multica/tasks 的行；详情在卡片字段上扩展） */
+export interface MulticaTaskCard {
+  /** 任务 UUID（详情与评论接口的路径参数） */
+  id: string
+  identifier: string
+  title: string
+  status: string
+  priority: string | null
+  status_name?: string | null
+  assignee_name?: string | null
+  /** 已分配负责人但姓名未能解析时 assignee_name 为空而 id 非空：界面标为「已分配」，与未分配区分 */
+  assignee_id?: string | null
+  /** member | agent | squad */
+  assignee_type?: string | null
+  project_name?: string | null
+  /** 归属项目但名称未能解析时 project_name 为空而 id 非空 */
+  project_id?: string | null
+  due_date?: string | null
+  updated_at?: string | null
+}
+
+/** 某状态列的一页：offset 游标，next_offset 为 null 表示没有下一页 */
+export interface MulticaTaskPage {
+  items: MulticaTaskCard[]
+  total: number
+  next_offset: number | null
+}
+
+/** 任务详情（GET /super-assistant/multica/tasks/{issue_id}） */
+export interface MulticaTaskDetail extends MulticaTaskCard {
+  description: string | null
+  children: MulticaTaskCard[]
+  /** 后端下发的任务直达地址；未提供时前端回退到生效 profile 的显式 web_url */
+  web_url: string | null
+  start_date?: string | null
+  created_at?: string | null
+  labels?: string[]
+  /** 来源可知时的补充属性；缺省不下发 */
+  number?: number | null
+  status_category?: string | null
+  parent_issue_id?: string | null
+  last_activity_at?: string | null
+}
+
+export interface MulticaTaskComment {
+  id: string
+  author_name?: string | null
+  author_type?: string | null
+  content: string
+  created_at?: string | null
+  parent_id?: string | null
+}
+
+/** 评论的一页：首页为最新一段，next_before/next_before_id 成对作为「加载更早」的游标 */
+export interface MulticaTaskCommentsPage {
+  items: MulticaTaskComment[]
+  next_before: string | null
+  next_before_id: string | null
+  /** 上游未提供完整评论历史：游标耗尽后仍有更早评论不可达 */
+  truncated: boolean
+}
+
+/** 任务中心三类只读请求共用的定位参数：按 profile 及其版本读取，配置变化后旧请求一律失效 */
+export interface MulticaTaskSource {
+  profile_id: string
+  revision: number
+}
+
+export interface MulticaTaskListQuery extends MulticaTaskSource {
+  status: MulticaTaskStatus
+  offset?: number
+  /** 默认 25，上限 100 */
+  limit?: number
+}
+
+export interface MulticaTaskCommentsQuery extends MulticaTaskSource {
+  before?: string | null
+  before_id?: string | null
+}
+
+/** 任务中心读取的超时：请求经后端转发上游，axios 默认无超时会让列/详情永久转圈 */
+const MULTICA_TASK_TIMEOUT_MS = 30_000
+
 /** Hindsight 长期记忆（用户级，跨全部 SA 会话共享；删除会话不影响记忆）。
  *  旧 SuperMemory/分区/蒸馏体系已随本迭代退役。 */
 export interface MemorySettings {
@@ -1048,9 +1134,10 @@ export const superAssistantApi = {
   multicaWorkspaces: () =>
     apiClientV2.get<MulticaWorkspacesResult>('/super-assistant/multica/workspaces'),
 
-  /** 多 profile 目录（含 effective 旧配置快照）：能力拓展弹窗 Multica tab 数据源 */
-  multicaProfiles: () =>
-    apiClientV2.get<MulticaProfilesResult>('/super-assistant/multica/profiles'),
+  /** 多 profile 目录（含 effective 旧配置快照）：能力拓展弹窗 Multica tab 数据源；
+   *  任务中心打开时经 signal 消费取消能力（关闭/切账号即中止在飞请求） */
+  multicaProfiles: (config?: { signal?: AbortSignal }) =>
+    apiClientV2.get<MulticaProfilesResult>('/super-assistant/multica/profiles', { signal: config?.signal }),
   createMulticaProfile: (body: MulticaProfilePayload & { name: string; base_url: string; workspace_id: string }) =>
     apiClientV2.post<MulticaProfile>('/super-assistant/multica/profiles', body),
   updateMulticaProfile: (id: string, body: MulticaProfilePayload) =>
@@ -1066,6 +1153,41 @@ export const superAssistantApi = {
   /** 已存 profile 的实时工作区列表（与全局 /multica/workspaces 同形） */
   multicaProfileWorkspaces: (id: string) =>
     apiClientV2.get<MulticaWorkspacesResult>(`/super-assistant/multica/profiles/${id}/workspaces`),
+
+  // ---- 任务中心（只读；后端按 profile_id + revision 定位数据源并做权限/配置校验）----
+  /** 某状态列的一页；limit 默认 25、上限 100。结构化错误（detail.code）：
+   *  409 MULTICA_TASK_SOURCE_CHANGED / MULTICA_TASKS_UNCONFIGURED、403 MULTICA_TASKS_FORBIDDEN、
+   *  429 MULTICA_TASK_RATE_LIMIT、502 MULTICA_TASK_UPSTREAM_ERROR */
+  multicaTasks: (query: MulticaTaskListQuery, config?: { signal?: AbortSignal }) => {
+    const { profile_id, revision, status, offset, limit } = query
+    return apiClientV2.get<MulticaTaskPage>('/super-assistant/multica/tasks', {
+      params: {
+        profile_id, revision, status,
+        offset: Math.max(0, offset ?? 0),
+        limit: Math.min(Math.max(1, limit ?? 25), 100),
+      },
+      signal: config?.signal,
+      timeout: MULTICA_TASK_TIMEOUT_MS,
+    })
+  },
+  /** 任务详情；404 MULTICA_TASK_NOT_FOUND 表示任务不存在或当前配置无权查看 */
+  multicaTask: (issueId: string, source: MulticaTaskSource, config?: { signal?: AbortSignal }) =>
+    apiClientV2.get<MulticaTaskDetail>(`/super-assistant/multica/tasks/${encodeURIComponent(issueId)}`, {
+      params: { profile_id: source.profile_id, revision: source.revision },
+      signal: config?.signal,
+      timeout: MULTICA_TASK_TIMEOUT_MS,
+    }),
+  /** 评论：首页为最新一段；before/before_id 必须成对传入以加载更早一页 */
+  multicaTaskComments: (issueId: string, query: MulticaTaskCommentsQuery, config?: { signal?: AbortSignal }) =>
+    apiClientV2.get<MulticaTaskCommentsPage>(`/super-assistant/multica/tasks/${encodeURIComponent(issueId)}/comments`, {
+      params: {
+        profile_id: query.profile_id,
+        revision: query.revision,
+        ...(query.before ? { before: query.before, before_id: query.before_id ?? null } : {}),
+      },
+      signal: config?.signal,
+      timeout: MULTICA_TASK_TIMEOUT_MS,
+    }),
 
   listRemoteAgents: () => apiClientV2.get<RemoteAgent[]>('/super-assistant/remote-agents'),
   createRemoteAgent: (body: RemoteAgentPayload) =>

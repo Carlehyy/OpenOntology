@@ -82,7 +82,7 @@ export const COMPONENT_CATALOG: ComponentCatalogEntry[] = [
     scenario: '日期/日程、看板、甘特、步骤条、文件上传等复合控件',
     component: 'reUI 自研件（Calendar / Kanban / Gantt / Stepper / File Upload）',
     status: 'available',
-    note: 'reui.io 拷贝源码，按 DESIGN.md §4.2 换肤（hex → 平台 token）。',
+    note: 'reui.io 拷贝源码，按 DESIGN.md §4.2 换肤（hex → 平台 token）。Kanban 仅用于需要拖拽或写入的交互式看板；只读、按状态分列且各列独立服务端分页的状态展示（无 DnD）不引入 reUI Kanban，直接用 ui/Button、ui/Badge 与语义令牌网格实现，不新增依赖（首个消费方：超级助手任务中心）。',
   },
   {
     scenario: '数字滚动、弹簧手势、morph 过渡等动效原语',
