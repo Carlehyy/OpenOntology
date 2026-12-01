@@ -100,7 +100,8 @@ export type MemoryStatusTone = 'ok' | 'busy' | 'idle' | 'warn'
 
 /** 记忆运行时状态的展示文案与色调（所有状态都可见，unconfigured 也给轻量提示） */
 export function memoryStatusPresentation(state: MemoryRuntimeState): { label: string; tone: MemoryStatusTone } {
-  if (state === 'ready') return { label: '记忆已同步', tone: 'ok' }
+  // ready 只说明记忆链路可用：可能还没有任何已同步的来源，不能说「已同步」
+  if (state === 'ready') return { label: '记忆可用', tone: 'ok' }
   if (state === 'syncing') return { label: '记忆同步中…', tone: 'busy' }
   if (state === 'unconfigured') return { label: '记忆未配置', tone: 'idle' }
   if (state === 'unavailable') return { label: '记忆服务不可用', tone: 'warn' }

@@ -716,11 +716,14 @@ def test_super_assistant_openapi_matches_pre_extraction_baseline():
 
     prefix = "/api/v2/super-assistant"
     memory_operations = {
+        # settings 的 model_config_id 自 0157 起代表平台唯一记忆模型（仅管理员
+        # 可写，非管理员携带即 403），响应新增 automatic_ready；契约结构不变。
         f"{prefix}/memory/settings": {"get", "patch"},
         f"{prefix}/memory/status": {"get"},
         f"{prefix}/memory/sources": {"get", "post"},
         f"{prefix}/memory/search": {"post"},
-        f"{prefix}/memory/sources/{{source_id}}": {"delete"},
+        # 单条详情供前端轮询 forgetting/forgotten 终态（跨 owner 与不存在统一 404）
+        f"{prefix}/memory/sources/{{source_id}}": {"delete", "get"},
         f"{prefix}/memory/sources/{{source_id}}/retry": {"post"},
         # 控制面一键免密（与 WeKnora/Kaneo 中继同构）：entry 受守卫、consume
         # 不挂平台守卫（浏览器顶层导航带不上 Bearer 头，一次性票据即凭证）。

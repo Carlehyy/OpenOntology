@@ -196,7 +196,7 @@ test('发送消息后渲染思考链与流式答复', async ({ page }) => {
 
   // 记忆状态以独立状态条呈现（最终态 ready），不产生聊天错误
   await expect(panel.getByTestId('memory-status-ready')).toBeVisible()
-  await expect(panel.getByText('记忆已同步')).toBeVisible()
+  await expect(panel.getByText('记忆可用')).toBeVisible()
   await expect(panel.getByText('生成失败')).toHaveCount(0)
 })
 

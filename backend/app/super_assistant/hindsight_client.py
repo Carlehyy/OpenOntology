@@ -4,12 +4,12 @@
 
 - ``GET    /health``：readiness 探测（DB 可达才 200，否则 503）；
 - ``PUT    /v1/default/banks/{bank_id}``：幂等创建/更新 bank；
-- ``PATCH  /v1/default/banks/{bank_id}/config``：bank 级层级配置覆盖
-  （llm_model 别名、retain_strategies 等）；
+- ``PATCH  /v1/default/banks/{bank_id}/config``：bank 级提炼策略覆盖；
 - ``POST   /v1/default/banks/{bank_id}/memories``：retain，``async=true`` +
   客户端提供 ``operation_id``（UUID，重放返回原 operation 不重复入队，
   复用他人 id 返回 409）；
 - ``POST   /v1/default/banks/{bank_id}/memories/recall``：召回；
+- ``GET    /v1/default/banks/{bank_id}/memories/list``：按文档核实有效记忆；
 - ``GET    /v1/default/banks/{bank_id}/operations/{operation_id}``：operation
   状态（pending/processing/completed/failed/cancelled/not_found）；
 - ``GET    /v1/default/banks/{bank_id}/documents``：文档列表（q 子串过滤，
@@ -17,10 +17,9 @@
 - ``DELETE /v1/default/banks/{bank_id}/documents/{document_id}``：删除文档
   及其全部记忆单元与关联 observation（引擎双扫已证）。
 
-不依赖未证实的端点（如 PATCH memories/invalidated）。错误 detail 只含
-状态码级受控代码，不回显上游正文。超时按调用方传入：召回路径用平台
-hindsight_timeout_seconds（默认 2s 总预算），worker 路径独立设置，互不
-复用。同步入口内运行可取消的异步 HTTP 请求，避免后台线程超时后遗留
+错误 detail 只含状态码级受控代码，不回显上游正文。召回路径使用平台
+hindsight_timeout_seconds（默认 5s 总预算），worker 路径独立配置超时。
+同步入口内运行可取消的异步 HTTP 请求，避免后台线程超时后遗留
 请求；测试可注入 transport。
 """
 from __future__ import annotations
@@ -176,6 +175,23 @@ class HindsightClient:
                 or not all(isinstance(fact, dict) for fact in facts.values())):
             raise HindsightUnavailableError("invalid_recall_response")
         return result
+
+    def has_indexed_memory(self, bank_id: str, document_id: str) -> bool:
+        """核实该文档至少有一条非空的有效记忆。"""
+        result = self._json(self._request(
+            "GET", f"/v1/default/banks/{bank_id}/memories/list",
+            params={"document_id": document_id, "state": "valid", "limit": 1},
+        ))
+        items = result.get("items")
+        if not isinstance(items, list) or any(
+            not isinstance(item, dict)
+            or item.get("document_id") != document_id
+            or item.get("state") != "valid"
+            or not isinstance(item.get("text"), str)
+            for item in items
+        ):
+            raise HindsightUnavailableError("invalid_memories_response")
+        return any(item["text"].strip() for item in items)
 
     # --- documents ---
 

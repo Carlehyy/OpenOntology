@@ -31,10 +31,25 @@ def _no_platform_hindsight(monkeypatch):
     monkeypatch.setattr(platform_settings, "hindsight_timeout_seconds", 2.0, raising=False)
 
 
+@pytest.fixture
+def enabled_admin(db, admin_user):
+    db.add(SuperAssistantMemorySetting(owner_id=admin_user.id, enabled=True))
+    db.commit()
+    return admin_user
+
+
+@pytest.fixture
+def enabled_editor(db, editor_user):
+    db.add(SuperAssistantMemorySetting(owner_id=editor_user.id, enabled=True))
+    db.commit()
+    return editor_user
+
+
 def _occurred() -> datetime:
     return datetime.now(timezone.utc) - timedelta(minutes=3)
 
 
+@pytest.mark.usefixtures("enabled_admin")
 class TestEnqueueMessage:
     def test_idempotent_and_flush_only(self, db, admin_user):
         first = hm.enqueue_message(
@@ -65,7 +80,8 @@ class TestEnqueueMessage:
                 role="user", content="  ", occurred_at=_occurred(),
             )
 
-    def test_cross_owner_same_message_id_independent(self, db, admin_user, editor_user):
+    def test_cross_owner_same_message_id_independent(self, db, admin_user, enabled_editor):
+        editor_user = enabled_editor
         a = hm.enqueue_message(
             db, owner_id=admin_user.id, conversation_id="c1", message_id="shared",
             role="user", content="内容", occurred_at=_occurred(),
@@ -84,7 +100,7 @@ class TestEnqueueMessage:
             role="user", content="已入队", occurred_at=_occurred(),
         )
         db.commit()
-        db.add(SuperAssistantMemorySetting(owner_id=admin_user.id, enabled=False))
+        hm.get_settings(db, admin_user.id).enabled = False
         db.commit()
         with pytest.raises(hm.MemoryDisabledError):
             hm.enqueue_message(
@@ -103,6 +119,7 @@ class TestEnqueueMessage:
             )
 
 
+@pytest.mark.usefixtures("enabled_admin")
 class TestEnqueueExplicit:
     def _message(self, db, admin_user, content="请记住我喜欢深色主题"):
         from app.super_assistant.models import (
@@ -172,6 +189,7 @@ class TestEnqueueExplicit:
             )
 
 
+@pytest.mark.usefixtures("enabled_admin")
 class TestManualSourceAndCorrection:
     def test_manual_source_shape(self, db, admin_user):
         source = hm.create_manual_source(db, owner_id=admin_user.id, content="常驻上海")
@@ -199,8 +217,8 @@ class TestManualSourceAndCorrection:
         # 旧行保留（历史追加，不覆盖）
         assert db.get(SuperAssistantMemorySource, first.id).status == "synced"
 
-    def test_correction_cross_owner_rejected(self, db, admin_user, editor_user):
-        target = hm.create_manual_source(db, owner_id=editor_user.id, content="x")
+    def test_correction_cross_owner_rejected(self, db, admin_user, enabled_editor):
+        target = hm.create_manual_source(db, owner_id=enabled_editor.id, content="x")
         db.commit()
         with pytest.raises(ValueError):
             hm.create_manual_source(
@@ -208,6 +226,7 @@ class TestManualSourceAndCorrection:
             )
 
 
+@pytest.mark.usefixtures("enabled_admin")
 class TestForgetAndRetry:
     def test_forget_tombstone_clears_lease(self, db, admin_user):
         source = hm.enqueue_message(
@@ -258,15 +277,13 @@ class TestRecall:
         db.commit()
         return source
 
-    def _configure(self, monkeypatch, db, owner_id, *, model="mc-1", enabled=True):
+    def _configure(self, monkeypatch, db, owner_id, *, enabled=True):
         from app.shared.config import settings as platform_settings
 
         monkeypatch.setattr(
             platform_settings, "hindsight_base_url", "http://hindsight", raising=False,
         )
-        db.add(SuperAssistantMemorySetting(
-            owner_id=owner_id, enabled=enabled, model_config_id=model,
-        ))
+        db.add(SuperAssistantMemorySetting(owner_id=owner_id, enabled=enabled))
         db.commit()
 
     def test_recall_strict_provenance(self, db, admin_user, monkeypatch):
@@ -348,12 +365,6 @@ class TestRecall:
         text, meta = hm.recall_context(db, admin_user.id, "q")
         assert text == ""
         assert meta["state"] == "unconfigured"  # 平台未配置
-        self._configure(monkeypatch, db, admin_user.id, model=None)
-        _, meta = hm.recall_context(db, admin_user.id, "q")
-        assert meta["state"] == "unconfigured"
-        assert meta["message"] == "未选择记忆模型"
-        db.query(SuperAssistantMemorySetting).delete()
-        db.commit()
         self._configure(monkeypatch, db, admin_user.id, enabled=False)
         _, meta = hm.recall_context(db, admin_user.id, "q")
         assert meta["state"] == "unconfigured"
@@ -429,6 +440,33 @@ class TestRecall:
         assert meta["state"] == "ready"
         assert text == ""
 
+    def test_injects_explicit_correction_and_skips_oversized_item(self, db, admin_user, monkeypatch):
+        self._configure(monkeypatch, db, admin_user.id)
+        old = self._synced(db, admin_user.id, "评审时间为 14:00")
+        correction = hm.create_manual_source(
+            db, owner_id=admin_user.id, content="评审改到北京时间 16:05（周四）",
+            correction_of=old.id,
+        )
+        correction.status = "synced"
+        correction.document_id = correction.id
+        db.commit()
+        old_id, correction_id = old.id, correction.id
+
+        class FakeClient:
+            def recall(self, bank_id, payload):
+                return {"results": [
+                    {"id": "oversized", "text": "长" * hm.RECALL_CONTEXT_CHAR_CAP,
+                     "document_id": old_id},
+                    {"id": "new", "text": correction.content, "document_id": correction_id},
+                ]}
+
+        monkeypatch.setattr(hm, "make_client", lambda timeout=None: FakeClient())
+        text, meta = hm.recall_context(db, admin_user.id, "评审定在几点")
+        assert meta["item_count"] == 1
+        assert "用户显式保存" in text
+        assert f"更正来源 {old_id[:8]}" in text
+        assert "北京时间 16:05（周四）" in text
+
     def test_search_returns_recall_items(self, db, admin_user, monkeypatch):
         self._configure(monkeypatch, db, admin_user.id)
         live = self._synced(db, admin_user.id, "用户在做供应链项目")
@@ -460,17 +498,15 @@ class TestStatus:
         # 1) 平台未配置
         status = hm.memory_status(db, admin_user.id)
         assert status["state"] == "unconfigured"
-        # 2) 有平台配置但未选模型
+        # 2) 有平台配置，但用户尚未启用
         monkeypatch.setattr(
             platform_settings, "hindsight_base_url", "http://hindsight", raising=False,
         )
         status = hm.memory_status(db, admin_user.id)
         assert status["state"] == "unconfigured"
-        assert "模型" in status["message"]
-        # 3) 选了模型：probe 通过 + 有 pending → syncing
-        setting = SuperAssistantMemorySetting(
-            owner_id=admin_user.id, enabled=True, model_config_id="mc-1",
-        )
+        assert status["message"] == "记忆功能未启用"
+        # 3) 无自动提炼模型仍可管理显式记忆；probe 通过且有 pending → syncing
+        setting = SuperAssistantMemorySetting(owner_id=admin_user.id, enabled=True)
         db.add(setting)
         db.commit()
 
@@ -504,15 +540,13 @@ class TestStatus:
         monkeypatch.setattr(hm, "make_client", lambda timeout=None: DeadClient())
         assert hm.memory_status(db, admin_user.id)["state"] == "unavailable"
 
-    def test_status_failed_counts(self, db, admin_user, monkeypatch):
+    def test_status_failed_counts(self, db, enabled_admin, monkeypatch):
         from app.shared.config import settings as platform_settings
 
+        admin_user = enabled_admin
         monkeypatch.setattr(
             platform_settings, "hindsight_base_url", "http://hindsight", raising=False,
         )
-        db.add(SuperAssistantMemorySetting(
-            owner_id=admin_user.id, enabled=True, model_config_id="mc-1",
-        ))
         source = hm.create_manual_source(db, owner_id=admin_user.id, content="x")
         db.commit()
         with TestSession() as session:
@@ -530,6 +564,7 @@ class TestStatus:
         assert status["failed_count"] == 1
 
 
+@pytest.mark.usefixtures("enabled_admin")
 class TestBankAndRetainItem:
     def test_ensure_bank_config(self, db, admin_user, monkeypatch):
         from app.shared.config import settings as platform_settings
@@ -558,9 +593,7 @@ class TestBankAndRetainItem:
         assert "retain_mission" in fake.banks[0][1]
         config = fake.configs[0][1]
         assert "llm_model" not in config  # 固定版本只允许服务级模型配置
-        strategy = config["retain_strategies"]["oo-explicit"]
-        assert strategy["retain_extraction_mode"] == "custom"
-        assert strategy["retain_custom_instructions"]
+        assert config["retain_strategies"] == {"oo-explicit": {"retain_extraction_mode": "chunks"}}
 
     def test_build_retain_item(self, db, admin_user):
         source = hm.enqueue_message(
@@ -568,7 +601,7 @@ class TestBankAndRetainItem:
             role="assistant", content="已达成：采用方案B", occurred_at=_occurred(),
             context="架构评审",
         )
-        item = hm.build_retain_item(source)
+        item = hm.build_retain_item(source, explicit=False)
         assert item["document_id"] == source.id
         assert item["metadata"]["role"] == "assistant"
         assert item["metadata"]["conversation_id"] == "conv-1"
@@ -576,21 +609,24 @@ class TestBankAndRetainItem:
         assert "strategy" not in item  # 非 explicit 用 bank 默认策略
         assert "+00:00" in item["timestamp"]  # ISO UTC
 
-        explicit = hm.create_manual_source(db, owner_id=admin_user.id, content="常驻上海")
-        item = hm.build_retain_item(explicit)
+        text = "北京时间每周四 16:05 评审（项目编号 MEM-219）"
+        explicit = hm.create_manual_source(db, owner_id=admin_user.id, content=text)
+        item = hm.build_retain_item(explicit, explicit=True)
         assert item["strategy"] == "oo-explicit"
         assert item["metadata"]["explicit"] == "true"
+        assert item["content"] == text
 
 
 class TestSettings:
     def test_get_settings_transient(self, db, admin_user):
         setting = hm.get_settings(db, admin_user.id)
-        assert setting.enabled is True
+        assert setting.enabled is False
         assert setting.model_config_id is None
         db.rollback()
         assert db.query(SuperAssistantMemorySetting).count() == 0  # 读路径不落库
 
-    def test_list_sources_excludes_forgotten(self, db, admin_user):
+    def test_list_sources_excludes_forgotten(self, db, enabled_admin):
+        admin_user = enabled_admin
         kept = hm.create_manual_source(db, owner_id=admin_user.id, content="保留")
         gone = hm.create_manual_source(db, owner_id=admin_user.id, content="已遗忘内容")
         db.commit()

@@ -3,7 +3,7 @@ import { useLocation, useNavigate, useSearchParams } from 'react-router-dom'
 import { Sender } from '@ant-design/x'
 import { ConfigProvider, theme as antdTheme } from 'antd'
 import {
-  ArrowDown, Check, Clock, Cpu, Layers3, List, ListChecks, Loader2, Megaphone, Menu, Mic, Monitor, MoreHorizontal, Network, Paperclip, Pencil, Plug,
+  ArrowDown, Brain, Check, Clock, Cpu, Layers3, List, ListChecks, Loader2, Megaphone, Menu, Mic, Monitor, MoreHorizontal, Network, Paperclip, Pencil, Plug,
   ScrollText, Send, Settings2, Square, SquareKanban, X,
 } from 'lucide-react'
 
@@ -932,11 +932,12 @@ export default function SuperAssistantPage() {
     setConversations(current => current.map(item => item.id === updated.id ? updated : item))
   }
 
-  // 会话右键「助手配置」快捷方式：打开面板并一次性落位到目标 tab。
+  // 会话右键「助手配置」快捷方式与头部「长期记忆」入口：打开面板并一次性落位到目标 tab。
   // 待审批 tab 的「完整反思」按当前选中会话执行——右键哪行就切到哪行，
-  // 保证审批作用域与所见行一致（其余 tab 是全局配置，不切聊天视图）
-  const openAssistantConfigTab = (tab: AssistantConfigTab, conversationId: string) => {
-    if (tab === 'approval') setSelectedId(conversationId)
+  // 保证审批作用域与所见行一致（其余 tab 是全局配置，不切聊天视图）；
+  // 头部入口没有行级上下文，conversationId 省略
+  const openAssistantConfigTab = (tab: AssistantConfigTab, conversationId?: string | null) => {
+    if (tab === 'approval' && conversationId) setSelectedId(conversationId)
     setConfigPendingTab(tab)
     setConfigOpen(true)
     // 移动端抽屉让位（右键为桌面交互，此行为窄屏菜单兜底）
@@ -1874,6 +1875,19 @@ export default function SuperAssistantPage() {
           >
             <Monitor size={15} />
           </button>
+          {/* 长期记忆入口：直达助手配置面板的「记忆」tab（记忆跨会话共享，不绑定当前会话）；
+              与定时任务同一档轻量描边——强调色留给实时浏览器/助手配置两个主入口；
+              窄屏收进「⋯」溢出菜单，镜像项见下方 Popover */}
+          <button
+            type="button"
+            onClick={() => openAssistantConfigTab('memory')}
+            aria-label="长期记忆"
+            title="长期记忆"
+            data-workbench-memory
+            className="hidden h-9 w-9 shrink-0 items-center justify-center rounded-lg border border-brand-line bg-[var(--color-context-usage-bg)] text-brand-ink transition-colors hover:border-brand focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring md:flex"
+          >
+            <Brain size={16} aria-hidden="true" />
+          </button>
           <button
             type="button"
             onClick={() => setConfigOpen(value => !value)}
@@ -1884,7 +1898,7 @@ export default function SuperAssistantPage() {
           >
             <Settings2 size={15} />
           </button>
-          {/* 窄屏溢出菜单：定时任务/实时浏览器/助手配置收进「⋯」，标题与模型选择器优先占位 */}
+          {/* 窄屏溢出菜单：定时任务/实时浏览器/长期记忆/助手配置收进「⋯」，标题与模型选择器优先占位 */}
           <Popover open={headerOverflowOpen} onOpenChange={setHeaderOverflowOpen}>
             <PopoverTrigger asChild>
               <button
@@ -1914,6 +1928,14 @@ export default function SuperAssistantPage() {
               >
                 <Monitor size={15} className="shrink-0 text-brand-ink" />
                 {browserDisplay === 'pip' ? '恢复实时浏览器' : '打开实时浏览器'}
+              </button>
+              <button
+                type="button"
+                onClick={() => { setHeaderOverflowOpen(false); openAssistantConfigTab('memory') }}
+                className="flex w-full items-center gap-2 rounded-lg px-2.5 py-2 text-left text-sm text-[var(--color-text-primary)] transition-colors hover:bg-[var(--color-bg-hover)] focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
+              >
+                <Brain size={15} className="shrink-0 text-brand-ink" />
+                长期记忆
               </button>
               <button
                 type="button"

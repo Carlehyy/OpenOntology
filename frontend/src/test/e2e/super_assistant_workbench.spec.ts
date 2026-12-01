@@ -3320,11 +3320,12 @@ test('AutoLoop 模拟：窄屏菜单顺序、规则入口与决策详情可返�
   await page.getByRole('button', { name: '更多操作', exact: true }).click()
   const menu = page.getByRole('dialog')
   // 五大功能入口已迁入聊天区域右键菜单：溢出菜单保留定时任务（头部图标窄屏让位标题的
-  // 镜像项）/实时浏览器/助手配置
-  await expect(menu.getByRole('button')).toHaveCount(3)
+  // 镜像项）/实时浏览器/长期记忆/助手配置
+  await expect(menu.getByRole('button')).toHaveCount(4)
   await expect(menu.getByRole('button').nth(0)).toHaveText(/定时任务/)
   await expect(menu.getByRole('button').nth(1)).toHaveText(/实时浏览器/)
-  await expect(menu.getByRole('button').nth(2)).toHaveText(/助手配置/)
+  await expect(menu.getByRole('button').nth(2)).toHaveText(/长期记忆/)
+  await expect(menu.getByRole('button').nth(3)).toHaveText(/助手配置/)
   await page.keyboard.press('Escape')
   await page.getByRole('button', { name: '打开工作台导航' }).click()
   await page.getByRole('button', { name: '规则路由', exact: true }).click()
@@ -4974,20 +4975,21 @@ test('聊天区域右键菜单：各入口点击行为正确（含提交工单�
   await weknoraPopup.close()
 })
 
-test('窄屏：溢出菜单移除五大入口仅留实时浏览器/助手配置，聊天右键菜单同样可用', async ({ page }) => {
+test('窄屏：溢出菜单移除五大入口仅留实时浏览器/长期记忆/助手配置，聊天右键菜单同样可用', async ({ page }) => {
   await seedAuth(page)
   await mockApis(page)
   await page.setViewportSize({ width: 390, height: 844 })
   await page.goto('/#/super-assistant?conversation=c-earlier')
 
-  // 窄屏「更多操作」溢出菜单：五大入口已迁入聊天区域右键菜单，保留定时任务
-  // （头部图标窄屏让位标题的镜像项）/实时浏览器/助手配置三项
+  // 窄屏「更多操作」溢出菜单：五大功能入口已迁入聊天区域右键菜单，保留定时任务
+  // （头部图标窄屏让位标题的镜像项）/实时浏览器/长期记忆/助手配置四项
   await page.getByRole('button', { name: '更多操作' }).click()
   const menu = page.getByRole('dialog')
-  await expect(menu.getByRole('button')).toHaveCount(3)
+  await expect(menu.getByRole('button')).toHaveCount(4)
   await expect(menu.getByRole('button').nth(0)).toHaveText(/定时任务/)
   await expect(menu.getByRole('button').nth(1)).toHaveText(/实时浏览器/)
-  await expect(menu.getByRole('button').nth(2)).toHaveText(/助手配置/)
+  await expect(menu.getByRole('button').nth(2)).toHaveText(/长期记忆/)
+  await expect(menu.getByRole('button').nth(3)).toHaveText(/助手配置/)
   await page.keyboard.press('Escape')
 
   // 聊天区域右键菜单在窄屏同样弹出且六项齐备
@@ -5991,6 +5993,68 @@ test('助手完成但无正文时如实展示「助手未返回文本」', async
   await expect(page.getByText('助手未返回文本')).toBeVisible()
   // 旧文案不应残留
   await expect(page.getByText('（无文本）')).toHaveCount(0)
+})
+
+/** 记忆接口最小 mock：仅保证打开「记忆」tab 时面板有数据可渲染（交互细节由 evolution spec 覆盖） */
+async function mockMemoryEndpoints(page: Page) {
+  await page.route('**/api/v2/super-assistant/memory/**', route => {
+    const path = new URL(route.request().url()).pathname
+    if (path.endsWith('/memory/settings')) {
+      return json(route, { enabled: false, model_config_id: null, automatic_ready: false, web_url: null })
+    }
+    if (path.endsWith('/memory/status')) {
+      return json(route, {
+        state: 'unconfigured', message: '', pending_count: 0, failed_count: 0, last_synced_at: null,
+      })
+    }
+    if (path.endsWith('/memory/sources')) return json(route, { items: [], total: 0 })
+    return route.fulfill({ status: 404, body: '{}' })
+  })
+}
+
+test('「长期记忆」入口：桌面在头部工具栏、窄屏收进溢出菜单，均直达配置面板「记忆」tab', async ({ page }) => {
+  // 深色主题：面板颜色全部走语义令牌，同一入口在暗色下照常可用
+  await seedAuth(page, 'admin', undefined, 'dark')
+  await mockApis(page)
+  await mockMemoryEndpoints(page)
+  await page.goto('/#/super-assistant')
+
+  const configPanel = page.getByRole('region', { name: '助手配置' })
+  const memoryEntry = page.getByRole('button', { name: '长期记忆', exact: true })
+
+  // 桌面：头部工具栏入口直接打开面板并一次性落位到记忆 tab（无需先展开面板再切 tab）；
+  // 键盘 Enter 同样可达
+  await expect(memoryEntry).toBeVisible()
+  await expect(configPanel).toBeHidden()
+  await memoryEntry.focus()
+  await page.keyboard.press('Enter')
+  await expect(configPanel).toBeVisible()
+  await expect(configPanel.getByTestId('memory-panel')).toBeVisible()
+  await expect(page.locator('html')).toHaveClass(/dark/)
+  await expect(configPanel.getByTestId('memory-status-unconfigured')).toBeVisible()
+  // 「记忆」tab 处于选中态
+  await expect(configPanel.getByRole('button', { name: '记忆', exact: true })).toHaveClass(/text-white/)
+
+  // 面板已开且停在别的 tab 时，再点入口仍回到记忆 tab
+  await configPanel.getByRole('button', { name: /^MCP/ }).click()
+  await expect(configPanel.getByTestId('memory-panel')).toHaveCount(0)
+  await memoryEntry.click()
+  await expect(configPanel.getByTestId('memory-panel')).toBeVisible()
+  await configPanel.getByLabel('关闭助手配置').click()
+  await expect(configPanel).toBeHidden()
+
+  // 窄屏：头部入口让位标题，收进「⋯」溢出菜单（定时任务/实时浏览器/长期记忆/助手配置）
+  await page.setViewportSize({ width: 390, height: 844 })
+  await expect(memoryEntry).toBeHidden()
+  await page.getByRole('button', { name: '更多操作' }).click()
+  const menu = page.getByRole('dialog')
+  await expect(menu.getByRole('button')).toHaveCount(4)
+  await expect(menu.getByRole('button').nth(2)).toHaveText(/长期记忆/)
+  await menu.getByRole('button', { name: '长期记忆' }).click()
+  // 移动端配置面板为卡内覆盖抽屉：出现关闭入口即视为打开
+  await expect(page.getByRole('button', { name: '关闭助手配置' })).toBeVisible()
+  await expect(configPanel.getByTestId('memory-panel')).toBeVisible()
+  await expect(page.getByRole('button', { name: '长期记忆', exact: true })).toBeHidden()
 })
 
 test('会话右键菜单：快捷操作齐备且无分组标题', async ({ page }) => {

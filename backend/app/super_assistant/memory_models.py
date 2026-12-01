@@ -9,7 +9,11 @@
     仅 owner 外键级联（删用户连记忆一起清理）；
   - 任务侧保存 status/attempt/backoff/租约/operation_id/document_id，
     天然与消息写入同事务（enqueue 只 flush 不 commit）。
-- ``SuperAssistantMemorySetting`` 是每用户开关与记忆模型选择。
+- ``SuperAssistantMemorySetting`` 是每用户的跨会话记忆开关；其
+  ``model_config_id`` 是 0157 之前的每用户模型选择，自平台唯一记忆模型
+  （``SuperAssistantMemoryModelSetting``）落地后只读不写，保留供回滚；
+- ``SuperAssistantMemoryModelSetting`` 是平台唯一的记忆提炼模型（单例行），
+  由管理员选定，对全部用户生效。
 """
 from __future__ import annotations
 
@@ -115,10 +119,13 @@ class SuperAssistantMemorySource(Base):
 
 
 class SuperAssistantMemorySetting(Base):
-    """每用户的跨会话记忆设置。
+    """每用户的跨会话记忆设置（独立于平台记忆模型的个人开关）。
 
-    enabled 默认 True：自动沉淀照常入队，即使尚未选择记忆模型（未选模型
-    时状态页显示 unconfigured，不盲猜现有模型）。
+    ``enabled`` 默认 False：跨会话记忆需要用户自行打开，没有默认同意。
+    自动沉淀另需平台记忆模型就绪（见 ``SuperAssistantMemoryModelSetting``）。
+
+    ``model_config_id`` 是 0157 之前的每用户模型选择，新代码只读不写、
+    不再参与模型解析：保留原值只为回滚到旧版本时旧链路仍能读到它。
     """
 
     __tablename__ = "super_assistant_memory_settings"
@@ -126,7 +133,29 @@ class SuperAssistantMemorySetting(Base):
     owner_id: Mapped[str] = mapped_column(
         String, ForeignKey("users.id", ondelete="CASCADE"), primary_key=True,
     )
-    enabled: Mapped[bool] = mapped_column(Boolean, nullable=False, default=True)
+    enabled: Mapped[bool] = mapped_column(Boolean, nullable=False, default=False)
+    model_config_id: Mapped[str | None] = mapped_column(
+        String, ForeignKey("model_configs.id", ondelete="SET NULL"), nullable=True,
+    )
+    created_at: Mapped[datetime] = mapped_column(DateTime, nullable=False, default=_now)
+    updated_at: Mapped[datetime] = mapped_column(DateTime, nullable=False, default=_now, onupdate=_now)
+
+
+class SuperAssistantMemoryModelSetting(Base):
+    """平台唯一的记忆提炼模型（单例行，``id`` 恒为 ``DEFAULT_ID``）。
+
+    Hindsight 的全部 LLM 调用都经这一个模型，由管理员在平台级选定、对
+    全部用户生效，与每用户开关 ``SuperAssistantMemorySetting`` 解耦。
+    ``model_config_id`` 为空即未配置：自动沉淀等待、记忆网关 503，不回退
+    也不猜测其他模型；所指模型配置被删除时由外键 ``SET NULL`` 回到未配置。
+    迁移 0157 总会建好 ``DEFAULT_ID`` 这一行。
+    """
+
+    DEFAULT_ID = "default"
+
+    __tablename__ = "super_assistant_memory_model_settings"
+
+    id: Mapped[str] = mapped_column(String(16), primary_key=True, default=DEFAULT_ID)
     model_config_id: Mapped[str | None] = mapped_column(
         String, ForeignKey("model_configs.id", ondelete="SET NULL"), nullable=True,
     )

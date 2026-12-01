@@ -367,9 +367,9 @@ def chat(
         )
     conversation.updated_at = datetime.now(timezone.utc)
     db.flush()
-    from app.super_assistant.hindsight_memory import enqueue_message, get_settings
+    from app.super_assistant.hindsight_memory import automatic_capture_enabled, enqueue_message
 
-    if user_message.content and get_settings(db, current_user.id).enabled:
+    if user_message.content and automatic_capture_enabled(db, current_user.id):
         enqueue_message(
             db, owner_id=current_user.id, conversation_id=conversation.id,
             message_id=user_message.id, role="user", content=user_message.content,

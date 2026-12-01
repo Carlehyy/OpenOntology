@@ -8,9 +8,26 @@ from pydantic import BaseModel, Field
 
 
 class MemorySettingsOut(BaseModel):
-    enabled: bool
-    model_config_id: str | None = None
-    web_url: str | None = None
+    """跨会话记忆设置：个人开关 + 平台级记忆模型的只读快照。"""
+
+    enabled: bool = Field(description="当前用户的跨会话记忆开关（默认关闭，需自行打开）")
+    model_config_id: str | None = Field(
+        default=None,
+        description=(
+            "平台唯一记忆模型的模型配置 id（管理员选定，对全部用户生效）；"
+            "未配置为 null。所指配置失效时仍原样返回，以 automatic_ready 为准"
+        ),
+    )
+    automatic_ready: bool = Field(
+        description=(
+            "平台记忆模型当前是否可用（已选型、启用、类型为 llm 且 provider 受支持），"
+            "与自动沉淀的写入闸门同源；为 false 时自动沉淀不写入，显式记忆与召回不受影响"
+        ),
+    )
+    web_url: str | None = Field(
+        default=None,
+        description="Hindsight 原生控制台根地址，仅管理员可见",
+    )
 
 
 class MemoryConsoleEntryOut(BaseModel):
@@ -19,8 +36,16 @@ class MemoryConsoleEntryOut(BaseModel):
 
 
 class MemorySettingsUpdate(BaseModel):
-    enabled: bool | None = None
-    model_config_id: str | None = None
+    enabled: bool | None = Field(
+        default=None, description="当前用户的跨会话记忆开关；未传不修改")
+    model_config_id: str | None = Field(
+        default=None,
+        description=(
+            "平台唯一记忆模型，仅管理员可写（非管理员携带本字段一律 403）："
+            "传模型配置 id 表示选定（须通过记忆模型能力校验，失败 400 且不修改），"
+            "显式传 null 表示清空"
+        ),
+    )
 
 
 class MemoryStatusOut(BaseModel):

@@ -113,11 +113,13 @@ def assert_matches_model(engine):
             "ck_sa_al_routing_policy_version"]
 
 
-def test_latest_head_is_0156_and_the_revision_is_self_contained():
+def test_0156_is_in_the_single_head_chain_and_the_revision_is_self_contained():
     cfg = config("sqlite://")
     scripts = ScriptDirectory.from_config(cfg)
     assert scripts.get_heads() == [LATEST_HEAD]
-    assert LATEST_HEAD == REVISION
+    # 0157（平台唯一记忆模型）接在 0156 之后；确切 head 由
+    # migrations/test_hindsight_memory_model_migration.py 钉住。
+    assert scripts.get_revision(LATEST_HEAD).down_revision == REVISION
     assert scripts.get_revision(REVISION).down_revision == PARENT
     # The frozen definition never imports application models.
     source = PATH.read_text(encoding="utf-8")
@@ -134,7 +136,7 @@ def test_round_trip_creates_validates_and_removes_versions(migration_db):
     assert ScriptDirectory.from_config(cfg).get_heads() == [LATEST_HEAD]
     command.upgrade(cfg, PARENT)
     owner = add_owner(engine)
-    command.upgrade(cfg, "head")
+    command.upgrade(cfg, REVISION)
     assert version(engine) == REVISION
     assert_matches_model(engine)
     add_version(engine, owner, 1)
@@ -147,7 +149,7 @@ def test_round_trip_creates_validates_and_removes_versions(migration_db):
     with engine.connect() as connection:
         assert connection.execute(text("SELECT count(*) FROM users")).scalar() == 1
     # Re-created by this revision alone: no registry create_all has run since.
-    command.upgrade(cfg, "head")
+    command.upgrade(cfg, REVISION)
     assert version(engine) == REVISION
     assert_matches_model(engine)
     owner = add_owner(engine)
@@ -165,14 +167,14 @@ def test_registry_precreated_table_and_rows_are_preserved(migration_db):
     owner = add_owner(engine, "policy-owner")
     add_version(engine, owner, 3, "kept")
     command.stamp(cfg, PARENT)
-    command.upgrade(cfg, "head")
+    command.upgrade(cfg, REVISION)
     assert version(engine) == REVISION
     assert_matches_model(engine)
     assert prompts(engine, owner) == [(3, "kept")]
     assert_immutable(engine, owner)
     # Re-running the revision validates the existing object and resets nothing.
     command.stamp(cfg, PARENT)
-    command.upgrade(cfg, "head")
+    command.upgrade(cfg, REVISION)
     assert version(engine) == REVISION
     assert prompts(engine, owner) == [(3, "kept")]
     assert_immutable(engine, owner)

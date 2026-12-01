@@ -1,24 +1,31 @@
 """跨会话记忆管理路由（挂载于 /api/v2/super-assistant 主前缀下）。
 
 全部端点按当前用户 owner 鉴权（bank 跨会话共享，但来源/设置/状态查询
-一律过滤 owner）。写路径 commit 后按行内 dispatch_id 代次派发 NATS 加速
-推进；派发失败由 memory_tasks.drain_once 补发兜底。
+一律过滤 owner）。记忆提炼模型是平台唯一的，由管理员选定、对全部用户
+生效；每用户只保留自己的 ``enabled`` 开关（跨会话记忆默认关闭，需自行
+打开）。写路径 commit 后按行内 dispatch_id 代次派发 NATS 加速推进；派发
+失败由 memory_tasks.drain_once 补发兜底。
 """
 from __future__ import annotations
 
-import logging
 from urllib.parse import urlsplit
 
 from fastapi import APIRouter, Depends, HTTPException, Query, Request
 from fastapi.responses import RedirectResponse
+import sqlalchemy as sa
+from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
 
 from app.auth.models import User
 from app.deps import get_current_user, get_db
 from app.model_configs.models import ModelConfig
 from app.shared.config import settings as platform_settings
-from app.super_assistant import hindsight_memory, hindsight_sso
-from app.super_assistant.memory_models import SuperAssistantMemorySetting
+from app.super_assistant import hindsight_memory, hindsight_sso, memory_llm
+from app.super_assistant.memory_models import (
+    SuperAssistantMemoryModelSetting,
+    SuperAssistantMemorySetting,
+    SuperAssistantMemorySource,
+)
 from app.super_assistant.memory_schemas import (
     MemoryConsoleEntryOut,
     MemorySearchOut,
@@ -31,8 +38,6 @@ from app.super_assistant.memory_schemas import (
     SourceListOut,
     SourceOut,
 )
-
-logger = logging.getLogger(__name__)
 
 router = APIRouter()
 # 控制面一键免密中继（/memory/console/sso）：浏览器以顶层导航抵达，带不上
@@ -49,20 +54,12 @@ _API_PREFIX = "/api/v2/super-assistant"
 _ALLOWED_PROVIDERS = {"openai", "compatible"}
 
 
-def _dispatch(source_id: str, dispatch_id: str) -> None:
-    """commit 后按当前代次令牌尽力派发；失败不阻断（drain_once 兜底）。"""
-    try:
-        from app.data_channel.pipeline_tasks.dispatch import (
-            dispatch_super_assistant_memory_sync,
-        )
-
-        dispatch_super_assistant_memory_sync(source_id, dispatch_id)
-    except Exception:
-        logger.warning("记忆同步派发失败（source=%s），等待对账补发", source_id)
-
-
 def _validate_model_config(db: Session, model_config_id: str) -> ModelConfig:
-    """显式指定的记忆模型必须合法且启用；失效直接 400，不回退默认。"""
+    """管理员显式指定的平台记忆模型必须合法、启用且通过能力探测。
+
+    调用方必须先确认是管理员再调用：探测是一次真实的模型调用。失效直接
+    400，不回退、不猜测其他模型。
+    """
     config = db.get(ModelConfig, model_config_id)
     if config is None or config.config_type != "llm":
         raise HTTPException(status_code=400, detail="模型配置不存在或不是 LLM")
@@ -73,8 +70,6 @@ def _validate_model_config(db: Session, model_config_id: str) -> ModelConfig:
             status_code=400,
             detail="记忆模型初期仅支持 openai / openai 兼容线",
         )
-    from app.super_assistant import memory_llm
-
     result = memory_llm.validate_memory_model(db, config.id)
     if not isinstance(result, dict) or not result.get("ok"):
         message = (
@@ -113,17 +108,58 @@ def _strict_web_origin(configured: str) -> str | None:
     return None
 
 
-def _memory_settings_out(
-    setting: SuperAssistantMemorySetting, current_user: User,
-) -> MemorySettingsOut:
+def _platform_model(db: Session) -> tuple[str | None, bool]:
+    """平台记忆模型快照：(单例行里存储的模型配置 id, 当前是否可用)。
+
+    可用性与自动沉淀的写入闸门、记忆网关同源（memory_llm.get_memory_model_config）。
+    所选配置失效时 id 仍原样返回，由 ``automatic_ready=False`` 表达失效。
+    """
+    setting = db.get(
+        SuperAssistantMemoryModelSetting, SuperAssistantMemoryModelSetting.DEFAULT_ID,
+    )
+    return (
+        setting.model_config_id if setting is not None else None,
+        memory_llm.get_memory_model_config(db) is not None,
+    )
+
+
+def _get_or_create(db: Session, model: type, ident: str):
+    """按单列主键取设置行；不存在则创建。
+
+    迁移 0157 已建好平台单例行，常规请求走到的是直接命中。行缺失时（只有
+    create_all 的库、手工删行）并发首写由主键约束仲裁：败者在 SAVEPOINT
+    回滚后改读胜者提交的行并照常更新，而不是以 500 失败。调用方应先完成
+    校验/探测再调用本函数，使冲突窗口只剩这一次 INSERT。
+    """
+    existing = db.get(model, ident)
+    if existing is not None:
+        return existing
+    (primary_key,) = sa.inspect(model).primary_key
+    candidate = model(**{primary_key.name: ident})
+    try:
+        with db.begin_nested():
+            db.add(candidate)
+            db.flush()
+    except IntegrityError:
+        existing = db.get(model, ident)
+        if existing is None:
+            raise
+        return existing
+    return candidate
+
+
+def _memory_settings_out(db: Session, current_user: User) -> MemorySettingsOut:
     web_url = None
     # 原生控制台是部署级管理入口，不沿用用户级 bank 的隔离边界。
     # 只向管理员返回独立配置的地址，不推导内网端口，也不附带服务凭据。
     configured = platform_settings.hindsight_web_url
     if current_user.role == "admin" and configured:
         web_url = _strict_web_origin(configured)
+    model_config_id, automatic_ready = _platform_model(db)
     return MemorySettingsOut(
-        enabled=setting.enabled, model_config_id=setting.model_config_id,
+        enabled=hindsight_memory.get_settings(db, current_user.id).enabled,
+        model_config_id=model_config_id,
+        automatic_ready=automatic_ready,
         web_url=web_url,
     )
 
@@ -133,8 +169,8 @@ def get_memory_settings(
     db: Session = Depends(get_db),
     current_user: User = Depends(get_current_user),
 ):
-    setting = hindsight_memory.get_settings(db, current_user.id)
-    return _memory_settings_out(setting, current_user)
+    """读取记忆设置：本人的 ``enabled`` 开关与平台记忆模型（对所有用户可见）。"""
+    return _memory_settings_out(db, current_user)
 
 
 @router.patch("/memory/settings", response_model=MemorySettingsOut)
@@ -143,22 +179,35 @@ def update_memory_settings(
     db: Session = Depends(get_db),
     current_user: User = Depends(get_current_user),
 ):
-    setting = db.get(SuperAssistantMemorySetting, current_user.id)
-    if setting is None:
-        setting = SuperAssistantMemorySetting(owner_id=current_user.id)
-        db.add(setting)
+    """更新记忆设置。
+
+    - ``enabled``：当前用户自己的跨会话记忆开关，任何用户可改；
+    - ``model_config_id``：平台唯一的记忆模型，**仅管理员可写**。非管理员只要
+      携带该字段（含显式 null）一律 403，且在任何模型校验之前拒绝——因此非
+      管理员无法借本端点触发记忆模型能力探测（真实的模型调用）。
+
+    校验先于任何落库：探测失败返回 400 时，同请求里的 ``enabled`` 也不会
+    被顺带写入。并发提交由主键约束与行锁仲裁，后写者覆盖先写者，不返回 500。
+    """
+    wants_model = "model_config_id" in body.model_fields_set
+    if wants_model and current_user.role != "admin":
+        raise HTTPException(
+            status_code=403, detail="记忆模型为平台级配置，仅管理员可修改")
+
+    model_config_id: str | None = None  # 显式 null 表示清空选择
+    if wants_model and body.model_config_id:
+        model_config_id = _validate_model_config(db, body.model_config_id).id
+
+    if wants_model:
+        _get_or_create(
+            db, SuperAssistantMemoryModelSetting,
+            SuperAssistantMemoryModelSetting.DEFAULT_ID,
+        ).model_config_id = model_config_id
     if body.enabled is not None:
-        setting.enabled = body.enabled
-    # model_config_id 显式传 null 表示清空选择；未传字段不覆盖
-    if "model_config_id" in body.model_fields_set:
-        if body.model_config_id:
-            config = _validate_model_config(db, body.model_config_id)
-            setting.model_config_id = config.id
-        else:
-            setting.model_config_id = None
+        _get_or_create(db, SuperAssistantMemorySetting, current_user.id).enabled = body.enabled
+
     db.commit()
-    db.refresh(setting)
-    return _memory_settings_out(setting, current_user)
+    return _memory_settings_out(db, current_user)
 
 
 @router.post("/memory/console/entry", response_model=MemoryConsoleEntryOut)
@@ -237,6 +286,31 @@ def list_memory_sources(
     )
 
 
+@router.get("/memory/sources/{source_id}", response_model=SourceOut)
+def get_memory_source(
+    source_id: str,
+    db: Session = Depends(get_db),
+    current_user: User = Depends(get_current_user),
+):
+    """单条记忆来源（同 owner）：供前端轮请新增/删除/重试后的同步进度。
+
+    与列表不同，这里照常返回 ``forgetting``/``forgotten`` 终态行（forgotten
+    是已在上游删除并核实的 tombstone）。来源不存在与属于其他用户统一 404，
+    响应与耗时都不区分，不泄露归属。
+    """
+    source = (
+        db.query(SuperAssistantMemorySource)
+        .filter(
+            SuperAssistantMemorySource.id == source_id,
+            SuperAssistantMemorySource.owner_id == current_user.id,
+        )
+        .first()
+    )
+    if source is None:
+        raise HTTPException(status_code=404, detail="记忆来源不存在")
+    return SourceOut.model_validate(source)
+
+
 @router.post("/memory/search", response_model=MemorySearchOut)
 def search_memories(
     body: MemorySearchRequest,
@@ -270,7 +344,8 @@ def create_memory_source(
         raise HTTPException(status_code=400, detail=str(exc)) from exc
     db.commit()
     db.refresh(source)
-    _dispatch(source.id, source.dispatch_id)
+    # commit 后按行内代次令牌尽力唤醒；失败由对账补发，不回滚已保存的请求。
+    hindsight_memory.dispatch_source(source.id, source.dispatch_id)
     return SourceOut.model_validate(source)
 
 
@@ -285,7 +360,8 @@ def delete_memory_source(
         raise HTTPException(status_code=404, detail="记忆来源不存在")
     db.commit()
     db.refresh(source)
-    _dispatch(source.id, source.dispatch_id)
+    # commit 后按行内代次令牌尽力唤醒；失败由对账补发，不回滚已保存的请求。
+    hindsight_memory.dispatch_source(source.id, source.dispatch_id)
     return SourceOut.model_validate(source)
 
 
@@ -303,5 +379,6 @@ def retry_memory_source(
         raise HTTPException(status_code=404, detail="记忆来源不存在")
     db.commit()
     db.refresh(source)
-    _dispatch(source.id, source.dispatch_id)
+    # commit 后按行内代次令牌尽力唤醒；失败由对账补发，不回滚已保存的请求。
+    hindsight_memory.dispatch_source(source.id, source.dispatch_id)
     return SourceOut.model_validate(source)

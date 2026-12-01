@@ -83,6 +83,28 @@ def test_recall_and_documents_paths():
     assert "q=doc-1" in seen[1][1] and "limit=10" in seen[1][1]
 
 
+def test_indexed_memory_checks_valid_units_for_exact_document():
+    def handler(request: httpx.Request) -> httpx.Response:
+        assert request.method == "GET"
+        assert request.url.path == "/v1/default/banks/b/memories/list"
+        assert dict(request.url.params) == {"document_id": "doc-1", "state": "valid", "limit": "1"}
+        return httpx.Response(200, json={"items": [{
+            "document_id": "doc-1", "state": "valid", "text": "每周四 16:05",
+        }]})
+
+    assert _client(handler).has_indexed_memory("b", "doc-1")
+    empty = _client(lambda _: httpx.Response(200, json={"items": []}))
+    assert not empty.has_indexed_memory("b", "doc-1")
+
+
+def test_indexed_memory_rejects_malformed_or_unrelated_units():
+    for items in (None, [{"document_id": "other", "state": "valid", "text": "x"}],
+                  [{"document_id": "doc-1", "state": "invalidated", "text": "x"}]):
+        client = _client(lambda _: httpx.Response(200, json={"items": items}))
+        with pytest.raises(HindsightUnavailableError, match="invalid_memories_response"):
+            client.has_indexed_memory("b", "doc-1")
+
+
 def test_delete_document_path():
     def handler(request: httpx.Request) -> httpx.Response:
         assert request.method == "DELETE"
@@ -187,8 +209,9 @@ def test_operations_get_path_and_config_patch():
 
     client = _client(handler)
     assert client.get_operation("b", "op", timeout=3.0)["status"] == "completed"
-    response = client.update_bank_config("b", {"llm_model": "oo-memory-u1"})
-    assert response["overrides"]["updates"] == {"llm_model": "oo-memory-u1"}
+    updates = {"retain_strategies": {"oo-explicit": {"retain_extraction_mode": "chunks"}}}
+    response = client.update_bank_config("b", updates)
+    assert response["overrides"]["updates"] == updates
     assert seen == [
         ("GET", "/v1/default/banks/b/operations/op"),
         ("PATCH", "/v1/default/banks/b/config"),

@@ -2,11 +2,14 @@
 
 Hindsight 独立进程的全部 LLM 调用经本端点回平台模型网关：模型固定别名
 ``oo-memory-default``（compose 部署值；Hindsight 侧不按 bank 覆写 llm_model，
-其 config PATCH 对静态字段返回 400，动态 owner 别名不可行）。网关解析唯一
-「enabled 且已选型」的 SuperAssistantMemorySetting（无 → 503 配置缺失、
-多条 → 503 歧义，均不任意选、不回退），owner 必须存在；复用 llm_gateway
-的调用记录、脱敏错误与 usage；不接受请求侧的 model_config_id/base_url/api_key。
-单用户产品已确认；平台鉴权与 bank 隔离由 Hindsight 侧保留。
+其 config PATCH 对静态字段返回 400，动态 owner 别名不可行）。网关把别名解析
+为**平台唯一**的记忆提炼模型：单例行 ``SuperAssistantMemoryModelSetting``
+（管理员选定、对全部用户生效）。未选型 → 503 配置缺失；所指模型配置停用、
+类型不是 llm 或 provider 不受支持 → 显式拒绝。任何失败都不回退、不任意选
+别的模型。模型是平台级的，与请求来自哪个用户的 bank 无关：请求面不携带也
+不解析 owner，日志只记模型配置 id。复用 llm_gateway 的调用记录、脱敏错误与
+usage；不接受请求侧的 model_config_id/base_url/api_key。平台鉴权与 bank
+隔离由 Hindsight 侧保留。
 
 挂载（main.py）：``include_router(memory_llm.router,
 prefix="/api/v2/super-assistant")``。无会话鉴权，仅共享 Bearer token
@@ -16,6 +19,9 @@ prefix="/api/v2/super-assistant")``。无会话鉴权，仅共享 Bearer token
 请求面对齐 Hindsight 固定源码 openai_compatible_llm.call 的非流式面；
 未知字段 422（extra=forbid）、不支持组合 400，绝不默默丢字段。解析失败
 一律显式报错，不回退默认模型；api_base 指回本端点即拒绝（防模型回环）。
+
+``get_memory_model_config`` 是「平台记忆模型是否可用」的唯一判定，自动沉淀
+的写入闸门、状态页与本网关共用，三处结论一致。
 """
 from __future__ import annotations
 
@@ -33,7 +39,6 @@ from fastapi.responses import JSONResponse
 from pydantic import BaseModel, ConfigDict, Field
 from sqlalchemy.orm import Session
 
-from app.auth.models import User
 from app.deps import get_db
 from app.model_configs.connectivity_service import safe_test_error
 from app.model_configs.llm_gateway import (
@@ -44,17 +49,31 @@ from app.model_configs.llm_gateway import (
 from app.model_configs.models import ModelConfig
 from app.model_configs.selector import llm_call_kwargs
 from app.shared.config import settings
-from app.super_assistant.memory_models import SuperAssistantMemorySetting
+from app.super_assistant.memory_models import SuperAssistantMemoryModelSetting
 
 logger = logging.getLogger(__name__)
 
 router = APIRouter(prefix="/internal/memory/v1")
 
-# 固定模型别名（compose 部署值）；唯一 enabled+已选型 MemorySetting 决定模型。
+# 固定模型别名（compose 部署值）；由平台唯一的记忆模型单例行决定真实模型。
 MEMORY_MODEL_ALIAS = "oo-memory-default"
 
 # 初期仅支持 OpenAI 兼容协议 provider（anthropic 分支无结构化透传）。
 ALLOWED_PROVIDERS = ("openai", "compatible")
+
+# 平台记忆模型解析失败码（网关 OpenAI 错误 envelope 的 ``code``，属机器
+# 契约，调用方据此区分处置，改名等同破坏性变更）：
+# - MODEL_UNCONFIGURED：管理员尚未选择平台记忆模型（503，配置后自愈）；
+# - MODEL_NOT_FOUND：所选模型配置被删除或停用（404）；
+# - MODEL_PROVIDER_UNSUPPORTED：所选 provider 不在允许集合（400）。
+MODEL_UNCONFIGURED = "memory_model_unconfigured"
+MODEL_NOT_FOUND = "model_not_found"
+MODEL_PROVIDER_UNSUPPORTED = "provider_unsupported"
+_MODEL_FAILURES: dict[str, tuple[int, str]] = {
+    MODEL_UNCONFIGURED: (503, "server_error"),
+    MODEL_NOT_FOUND: (404, "invalid_request_error"),
+    MODEL_PROVIDER_UNSUPPORTED: (400, "invalid_request_error"),
+}
 
 # 并发闸门：探针与正式调用共用，超限立即快速失败不排队。
 _MAX_CONCURRENT_CALLS = 4
@@ -155,61 +174,91 @@ class _ModelResolutionError(Exception):
         self.code = code
 
 
-def _resolve_call_kwargs(db: Session, alias: str) -> tuple[str, dict[str, Any]]:
-    """把固定 alias 解析为唯一启用记忆设置对应的平台模型调用参数；fail-closed。"""
-    def fail(status_code: int, message: str, err_type: str, code: str):
-        return _ModelResolutionError(status_code, message, err_type, code)
+def resolve_memory_model(db: Session) -> tuple[ModelConfig | None, str | None]:
+    """解析平台唯一记忆模型：可用返回 ``(config, None)``，否则 ``(None, 失败码)``。
 
-    if alias != MEMORY_MODEL_ALIAS:
-        raise fail(404, f"未知模型 {alias!r}：memory 网关仅接受固定别名 "
-                        f"{MEMORY_MODEL_ALIAS!r}",
-                   "invalid_request_error", "model_not_found")
-
-    candidates = (
-        db.query(SuperAssistantMemorySetting)
-        .filter(SuperAssistantMemorySetting.enabled.is_(True),
-                SuperAssistantMemorySetting.model_config_id.isnot(None))
-        .all()
+    静态判定四项：单例行存在且已选型、模型配置存在且启用、类型为 llm、
+    provider 属于 ``ALLOWED_PROVIDERS``。任一不满足即失败——不回退到默认
+    模型或其他用户的历史选择，也不读取每用户设置里的旧 ``model_config_id``。
+    """
+    setting = db.get(
+        SuperAssistantMemoryModelSetting, SuperAssistantMemoryModelSetting.DEFAULT_ID,
     )
-    eligible = [s for s in candidates if s.model_config_id]
-    if not eligible:
-        raise fail(503, "没有任何已启用且已选型的记忆设置（MemorySetting），"
-                        "请先在平台完成记忆模型配置",
-                   "server_error", "memory_model_unconfigured")
-    if len(eligible) > 1:
-        raise fail(503, f"存在 {len(eligible)} 条已启用且已选型的记忆设置，"
-                        "无法唯一确定记忆模型（单用户产品应仅一条）",
-                   "server_error", "memory_model_ambiguous")
-    setting = eligible[0]
-
-    owner_id = setting.owner_id
-    if db.get(User, owner_id) is None:
-        raise fail(503, f"记忆设置的 owner 不存在（owner_id={owner_id}），配置完整性异常",
-                   "server_error", "memory_owner_missing")
-
+    if setting is None or not setting.model_config_id:
+        return None, MODEL_UNCONFIGURED
     config = db.get(ModelConfig, setting.model_config_id)
     if config is None or not config.enabled or (config.config_type or "llm") != "llm":
-        raise fail(404, f"记忆设置指向的模型配置不存在或已停用（{setting.model_config_id}）",
-                   "invalid_request_error", "model_not_found")
+        return None, MODEL_NOT_FOUND
     if str(config.provider or "").lower() not in ALLOWED_PROVIDERS:
-        raise fail(400, f"记忆模型仅支持 openai/compatible provider，当前为 {config.provider!r}",
-                   "invalid_request_error", "provider_unsupported")
+        return None, MODEL_PROVIDER_UNSUPPORTED
+    return config, None
+
+
+def get_memory_model_config(db: Session) -> ModelConfig | None:
+    """平台唯一记忆提炼模型；未配置或已失效返回 ``None``。
+
+    自动沉淀的写入闸门、记忆状态与记忆网关共用本判定。不抛异常、不回退、
+    不猜测其他模型；密钥可解密性与模型名在真正发起调用时才校验。
+    """
+    return resolve_memory_model(db)[0]
+
+
+def _model_failure(failure: str, db: Session) -> _ModelResolutionError:
+    """把 ``resolve_memory_model`` 的失败码展开为带可读消息的网关错误。
+
+    所需行在 ``resolve_memory_model`` 里已加载进会话 identity map，这里的
+    ``db.get`` 不再发查询；行缺失（配置被删）时消息如实写 None。
+    """
+    status_code, err_type = _MODEL_FAILURES[failure]
+    setting = db.get(
+        SuperAssistantMemoryModelSetting, SuperAssistantMemoryModelSetting.DEFAULT_ID,
+    )
+    model_config_id = setting.model_config_id if setting is not None else None
+    if failure == MODEL_UNCONFIGURED:
+        message = "平台尚未配置记忆模型，请管理员在记忆设置中选择"
+    elif failure == MODEL_NOT_FOUND:
+        message = f"平台记忆模型配置不存在或已停用（{model_config_id}）"
+    else:
+        config = db.get(ModelConfig, model_config_id) if model_config_id else None
+        provider = config.provider if config is not None else None
+        message = f"记忆模型仅支持 openai/compatible provider，当前为 {provider!r}"
+    return _ModelResolutionError(status_code, message, err_type, failure)
+
+
+def _resolve_call_kwargs(db: Session, alias: str) -> dict[str, Any]:
+    """把固定 alias 解析为平台记忆模型的调用参数；fail-closed。
+
+    模型取自平台级单例设置，不从请求正文推断；模型是平台级的，不存在
+    按用户的 owner。返回值只有调用参数（含 ``model_config_id``，供日志归因）。
+    """
+    if alias != MEMORY_MODEL_ALIAS:
+        raise _ModelResolutionError(
+            404, f"未知模型 {alias!r}：memory 网关仅接受固定别名 "
+                 f"{MEMORY_MODEL_ALIAS!r}",
+            "invalid_request_error", "model_not_found")
+
+    config, failure = resolve_memory_model(db)
+    if config is None or failure is not None:
+        raise _model_failure(failure or MODEL_UNCONFIGURED, db)
 
     try:
         call_kwargs = llm_call_kwargs(config)
     except ValueError as exc:  # 密钥解密失败等：显式报错，不回退
-        raise fail(500, str(exc), "server_error", "model_config_error") from exc
+        raise _ModelResolutionError(
+            500, str(exc), "server_error", "model_config_error") from exc
     if not call_kwargs:
-        raise fail(500, "记忆模型配置缺少模型名", "server_error", "model_config_error")
+        raise _ModelResolutionError(
+            500, "记忆模型配置缺少模型名", "server_error", "model_config_error")
 
     api_base = str(call_kwargs.get("api_base") or "")
     if api_base and _LOOP_BACK_PATH_MARK in (urlsplit(api_base).path or ""):
-        raise fail(400, "记忆模型的 api_base 指回本 memory 端点，禁止模型回环",
-                   "invalid_request_error", "model_loop_forbidden")
+        raise _ModelResolutionError(
+            400, "记忆模型的 api_base 指回本 memory 端点，禁止模型回环",
+            "invalid_request_error", "model_loop_forbidden")
 
     call_kwargs["timeout_seconds"] = _CALL_TIMEOUT_SECONDS
     call_kwargs["retry_max_attempts"] = _GATEWAY_RETRY_MAX_ATTEMPTS
-    return owner_id, call_kwargs
+    return call_kwargs
 
 
 def _usage_counts(result: dict[str, Any]) -> tuple[int, int] | None:
@@ -291,11 +340,13 @@ def memory_chat_completions(
         return _error_response(400, str(exc), "invalid_request_error", "unsupported_request")
 
     try:
-        owner_id, call_kwargs = _resolve_call_kwargs(db, request.model)
+        call_kwargs = _resolve_call_kwargs(db, request.model)
     except _ModelResolutionError as exc:
         logger.warning("memory llm alias 解析失败 model=%s code=%s",
                        request.model, exc.code)
         return _error_response(exc.status_code, exc.message, exc.err_type, exc.code)
+    # 模型是平台级的：日志只按模型配置 id 归因，不伪造 bank/owner。
+    model_config_id = call_kwargs.get("model_config_id")
 
     if not _CALL_SEMAPHORE.acquire(blocking=False):
         return _error_response(
@@ -315,14 +366,14 @@ def memory_chat_completions(
             return_finish_reason=True,
         )
     except LLMError as exc:
-        logger.warning("memory llm 上游失败 owner=%s latency_ms=%d",
-                       owner_id, int((time.monotonic() - started) * 1000))
+        logger.warning("memory llm 上游失败 model_config=%s latency_ms=%d",
+                       model_config_id, int((time.monotonic() - started) * 1000))
         return _error_response(
             502, _safe_error_message(str(exc)) or "上游 LLM 调用失败",
             "upstream_error", "llm_error")
     except Exception as exc:  # noqa: BLE001 — 网关端点统一收口，消息脱敏后返回
-        logger.warning("memory llm 调用异常 owner=%s error=%s",
-                       owner_id, type(exc).__name__)
+        logger.warning("memory llm 调用异常 model_config=%s error=%s",
+                       model_config_id, type(exc).__name__)
         return _error_response(
             502, _safe_error_message(str(exc)) or "上游 LLM 调用失败",
             "upstream_error", "llm_error")
@@ -332,15 +383,15 @@ def memory_chat_completions(
     usage = _usage_counts(result)
     if usage is None:
         # 选型探针已要求 usage；运行期缺失属上游异常，显式报错不伪造成零消耗。
-        logger.warning("memory llm 上游未返回 usage owner=%s", owner_id)
+        logger.warning("memory llm 上游未返回 usage model_config=%s", model_config_id)
         return _error_response(
             502, "上游模型未返回可用 usage，拒绝以零消耗伪账返回",
             "upstream_error", "usage_missing")
 
     prompt_tokens, completion_tokens = usage
     logger.info(
-        "memory llm call owner=%s model=%s finish=%s in=%d out=%d latency_ms=%d",
-        owner_id, request.model, result.get("finish_reason"),
+        "memory llm call model_config=%s model=%s finish=%s in=%d out=%d latency_ms=%d",
+        model_config_id, request.model, result.get("finish_reason"),
         prompt_tokens, completion_tokens,
         int((time.monotonic() - started) * 1000))
     return JSONResponse(content=_openai_chat_response(
@@ -348,7 +399,8 @@ def memory_chat_completions(
 
 
 # ---------------------------------------------------------------------------
-# 模型能力探针（memory_router 保存模型选择时调用；用户态鉴权由调用方负责）
+# 模型能力探针（memory_router 保存平台记忆模型时调用；仅管理员可达，鉴权由
+# 调用方在发起探针之前完成——探针会产生真实模型调用，不得被非管理员触发）
 # ---------------------------------------------------------------------------
 
 _PROBE_SCHEMA = {
@@ -362,7 +414,7 @@ _STRUCTURED_UNSUPPORTED_HINTS = ("response_format", "json_schema", "json_object"
 
 
 def validate_memory_model(db: Session, model_config_id: str) -> dict[str, Any]:
-    """校验给定模型配置可作为记忆模型：静态检查 + 一次小样例结构化探测。
+    """校验给定模型配置可作为平台记忆模型：静态检查 + 一次小样例结构化探测。
 
     返回 ``{"ok", "code", "message"}``，成功附 ``"usage"`` 证据。不回退、
     不落 last_test_*；错误消息脱敏。探针与正式调用共用并发闸门与网关

@@ -472,13 +472,53 @@ env_file 服务可能继承该值但不使用；不经 GitHub secrets 物化）�
 直开同样如此）。Redis 不可用或控制面未就绪时中继 fail-closed，不影响记忆
 写入/召回链路。密钥本身仍只保存在服务器 `.env`，平台页面不回显。
 
-记忆 LLM 的模型选择是服务级的、每用户只有一个"当前模型"：Compose 三文件
-把 Hindsight 的 `HINDSIGHT_API_LLM_MODEL` 固定为平台别名
+记忆 LLM 的模型是**平台唯一**的，由管理员在超级助手记忆面板选定：Compose
+三文件把 Hindsight 的 `HINDSIGHT_API_LLM_MODEL` 固定为平台别名
 `oo-memory-default`（Hindsight 1.2.0 禁止 bank 级 `llm_model` 覆盖，部署不
-提供也不接受自定义别名变量）。平台记忆网关收到该别名的请求后，从该用户的
-记忆设置中取「唯一一条 `enabled` 且 `model_config_id` 非空」的记录解析真实
-模型（复用平台模型配置，不向 Hindsight 存任何模型密钥）：0 条或多条满足
-条件时返回 503，管理员需把该用户的记忆设置收敛为恰好一条启用的模型。
+提供也不接受自定义别名变量）。平台记忆网关收到该别名的请求后，按单例设置
+`super_assistant_memory_model_settings`（`id='default'`）解析真实模型（复用
+平台模型配置，不向 Hindsight 存任何模型密钥）；模型与请求来自哪个用户的
+bank 无关。同一判定（`memory_llm.get_memory_model_config`）也是自动沉淀的
+写入闸门，两处结论一致：未选型返回 503 `memory_model_unconfigured`，所选
+配置被删除、停用或类型不是 llm 返回 404 `model_not_found`，provider 不是
+openai/compatible 返回 400 `provider_unsupported`；任何情形都不回退到别的
+模型。
+
+记忆设置接口（`GET`/`PATCH /api/v2/super-assistant/memory/settings`）：
+
+- `enabled`：每用户的跨会话记忆开关，**默认关闭**，由用户自行打开；任何
+  用户只能改自己的值。
+- `model_config_id`：平台记忆模型的模型配置 id，对所有用户只读可见，**仅
+  管理员可写**。非管理员只要携带该字段（含显式 null）一律 403，且拒绝发生
+  在模型探测之前。管理员保存时模型仍须启用、类型为 llm、provider 为
+  openai/compatible，并通过一次结构化输出能力探测（真实的小样例调用）；
+  失败返回 400 且不修改任何设置。显式传 null 表示清空。
+- `automatic_ready`：平台记忆模型当前可用（已选型、启用、llm、provider 受
+  支持），供前端据此给出信号。为 false 时自动沉淀不写入，用户手动新增的
+  显式记忆与召回不受影响；此时 `model_config_id` 可能仍指向一个已失效的
+  配置，以 `automatic_ready` 为准。
+
+升级（迁移 `0157_memory_model_setting`）一次性处理两项存量事项，迁移日志
+会写明结果：
+
+- 模型继承：仅当全部「开关已打开且所指模型仍有效」的旧每用户选择指向
+  同一个模型、且其中至少一条属于管理员时，才把它作为平台模型；无候选、
+  多个模型冲突或只有非管理员选择过时一律留空，由管理员指定。单例行
+  （`id='default'`）随迁移建好，留空时 `model_config_id` 为 NULL。部署后
+  请管理员在记忆面板确认一次平台记忆模型。
+- 旧来源停放：旧版本没有设置行的用户默认被视为已启用，其从未提交过的
+  自动来源（`pending`/`failed`/`processing`、非显式、无 `operation_id`/
+  `document_id`）在升级时停在 `dead` 并标注「旧来源从未同步，可查看后
+  重试」。正文保留但不会自动发出；用户打开开关后可在面板查看并逐条重试。
+  `processing` 也算从未提交：worker 先落 `operation_id` 再提交，在途 worker
+  的条件转移会被 `dead` 状态栅栏挡住。
+
+回滚到 0157 之前的版本：迁移只删除单例表，每用户的设置行（含旧的
+`model_config_id`）原样保留，旧代码据此恢复「各用户使用各自选择的模型」。
+管理员在升级后改选的平台模型会随表丢失——回滚前先用
+`SELECT model_config_id FROM super_assistant_memory_model_settings` 记下，
+回滚后在旧界面按用户重新选择。仍带停放标记的来源会还原为 `pending`
+（恢复旧版本的排队状态），用户已经重试或删除的来源不受影响。
 
 embedding 固定为 ONNX `intfloat/multilingual-e5-small`（384 维，E5 非对称
 前缀），模型不在镜像内：首启需 HuggingFace egress 下载。缓存走

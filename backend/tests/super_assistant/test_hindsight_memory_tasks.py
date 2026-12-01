@@ -9,8 +9,12 @@ from sqlalchemy import update
 
 from app.super_assistant import hindsight_memory as hm
 from app.super_assistant import memory_tasks as mt
-from app.super_assistant.hindsight_client import HindsightError, HindsightNotFoundError
+from app.model_configs.models import ModelConfig
+from app.super_assistant.hindsight_client import (
+    HindsightError, HindsightNotFoundError, HindsightUnavailableError,
+)
 from app.super_assistant.memory_models import (
+    SuperAssistantMemoryModelSetting,
     SuperAssistantMemorySetting,
     SuperAssistantMemorySource,
 )
@@ -25,6 +29,7 @@ class FakeClient:
         self.retains: list[tuple[str, list[dict], str]] = []
         self.ensured = 0
         self.op_calls = 0
+        self.index_checks: list[str] = []
         self.deleted: list[str] = []
         self.documents: list[str] = []
         self.retain_hook = None  # callable(items, op_id) 在提交瞬间回调
@@ -55,6 +60,10 @@ class FakeClient:
         self.op_calls += 1
         return {"operation_id": operation_id, "status": self.op_status}
 
+    def has_indexed_memory(self, bank_id, document_id):
+        self.index_checks.append(document_id)
+        return document_id in self.documents
+
     def delete_document(self, bank_id, document_id):
         if document_id not in self.documents:
             raise HindsightNotFoundError(404, "not_found")
@@ -76,17 +85,19 @@ def worker_env(monkeypatch):
     monkeypatch.setattr(platform_settings, "hindsight_base_url", "http://hindsight", raising=False)
     monkeypatch.setattr(platform_settings, "hindsight_api_key", "key", raising=False)
     monkeypatch.setattr("app.database.SessionLocal", TestSession)
+    with TestSession() as db:
+        db.add(ModelConfig(id="mc-1", name="记忆模型桩", provider="compatible", created_by="owner-1"))
+        db.add(SuperAssistantMemoryModelSetting(id="default", model_config_id="mc-1"))
+        db.commit()
     hm._BANK_CONFIG_CACHE.clear()
     yield
     hm._BANK_CONFIG_CACHE.clear()
 
 
-def _seed(owner_id="owner-1", *, status="pending", model_config_id="mc-1", **kwargs) -> str:
+def _seed(owner_id="owner-1", *, status="pending", **kwargs) -> str:
     with TestSession() as db:
         if db.get(SuperAssistantMemorySetting, owner_id) is None:
-            db.add(SuperAssistantMemorySetting(
-                owner_id=owner_id, enabled=True, model_config_id=model_config_id,
-            ))
+            db.add(SuperAssistantMemorySetting(owner_id=owner_id, enabled=True))
         source = SuperAssistantMemorySource(
             owner_id=owner_id, source_message_id=f"m-{uuid4_hex()}", version=1,
             role="user", content="用户偏好深色主题",
@@ -212,7 +223,10 @@ class TestHappyPath:
 class TestConfigGate:
     def test_no_model_waits_without_burning_retry(self, monkeypatch):
         """未选记忆模型：等待而非失败，且不消耗重试额度。"""
-        source_id = _seed(model_config_id=None)
+        source_id = _seed()
+        with TestSession() as db:
+            db.get(SuperAssistantMemoryModelSetting, "default").model_config_id = None
+            db.commit()
         fake = FakeClient()
         monkeypatch.setattr(mt, "_client", lambda timeout=None: fake)
         mt.process_message({"source_id": source_id})
@@ -220,8 +234,15 @@ class TestConfigGate:
         assert row.status == "pending"
         assert row.error is None
         assert fake.retains == []
+        assert row.operation_id is None
         assert row.attempt == 0
         assert _aware(row.next_attempt_at) > datetime.now(timezone.utc) + timedelta(minutes=4)
+
+        explicit = _seed(explicit=True)
+        mt.process_message({"source_id": explicit})
+        assert _row(explicit).status == "synced"
+        assert fake.index_checks == [explicit]
+        assert fake.retains[0][1][0]["strategy"] == "oo-explicit"
 
 
 class TestFailureCap:
@@ -440,6 +461,135 @@ class TestFailurePolicy:
 
 
 class TestExplicitSnapshot:
+    def test_no_effective_units_requires_new_retain_after_manual_retry(self, monkeypatch):
+        source_id = _seed(explicit=True)
+        fake = FakeClient()
+        has_indexed_memory = fake.has_indexed_memory
+        fake.has_indexed_memory = lambda *_: False
+        monkeypatch.setattr(mt, "_client", lambda timeout=None: fake)
+
+        mt.process_message({"source_id": source_id})
+        row = _row(source_id)
+        assert row.status == "dead"
+        assert "未生成" in row.error
+        assert row.content == "用户偏好深色主题"
+        assert row.document_id == source_id
+        assert row.operation_id is None
+        failed_op = fake.retains[0][2]
+
+        with TestSession() as db:
+            hm.retry_source(db, row.owner_id, row.id)
+            db.commit()
+        fake.has_indexed_memory = has_indexed_memory
+        mt.process_message({"source_id": source_id})
+        assert _row(source_id).status == "synced"
+        assert fake.retains[-1][2] != failed_op
+        assert fake.index_checks == [source_id]
+        assert fake.documents == [source_id]
+
+    def test_index_verification_failure_rechecks_same_operation(self, monkeypatch):
+        source_id = _seed(explicit=True)
+        fake = FakeClient()
+        has_indexed_memory = fake.has_indexed_memory
+
+        def unavailable(*_):
+            raise HindsightUnavailableError("verification timeout")
+
+        fake.has_indexed_memory = unavailable
+        monkeypatch.setattr(mt, "_client", lambda timeout=None: fake)
+        mt.process_message({"source_id": source_id})
+        row = _row(source_id)
+        assert row.status == "failed"
+        assert row.operation_id == fake.retains[0][2]
+        assert row.operation_explicit is True
+
+        fake.has_indexed_memory = has_indexed_memory
+        _make_due(source_id)
+        mt.process_message({"source_id": source_id})
+        assert _row(source_id).status == "synced"
+        assert len(fake.retains) == 1
+        assert fake.index_checks == [source_id]
+
+    def test_replayed_submission_uses_saved_strategy(self, monkeypatch):
+        source_id = _seed(operation_id="op-auto", operation_explicit=False, explicit=True)
+        fake = FakeClient(op_status="not_found")
+        fake.retain_hook = lambda *_: setattr(fake, "op_status", "completed")
+        monkeypatch.setattr(mt, "_client", lambda timeout=None: fake)
+
+        mt.process_message({"source_id": source_id})
+        _, items, op_id = fake.retains[0]
+        assert op_id == "op-auto"
+        assert "strategy" not in items[0]
+        assert items[0]["metadata"]["explicit"] == "false"
+        assert fake.index_checks == []
+        assert _row(source_id).status == "pending"
+
+    @pytest.mark.parametrize("late_automatic_wins", [False, True])
+    def test_promoted_missing_operation_finishes_without_model(self, monkeypatch, late_automatic_wins):
+        source_id = _seed(operation_id="op-auto", operation_explicit=False, explicit=True)
+        with TestSession() as db:
+            db.get(SuperAssistantMemoryModelSetting, "default").model_config_id = None
+            db.commit()
+        fake = FakeClient()
+        operation_ids = set()
+
+        def get_operation(bank_id, op_id, *, timeout=None):
+            if op_id not in operation_ids:
+                raise HindsightNotFoundError(404, "not_found")
+            return {"status": "completed"}
+
+        def submit(items, op_id):
+            assert items[0]["strategy"] == "oo-explicit"
+            row = _row(source_id)
+            assert row.operation_id == op_id  # 直到终态都保留可能晚到的旧操作 ID
+            if op_id == "op-auto":
+                assert row.operation_explicit is False
+                if late_automatic_wins:
+                    operation_ids.add(op_id)
+                    raise mt.HindsightConflictError(409, "same operation already accepted")
+            else:
+                assert row.operation_explicit is True
+            operation_ids.add(op_id)
+
+        fake.get_operation = get_operation
+        fake.retain_hook = submit
+        monkeypatch.setattr(mt, "_client", lambda timeout=None: fake)
+
+        mt.process_message({"source_id": source_id})
+        row = _row(source_id)
+        assert "op-auto" in operation_ids
+        assert row.status == "pending"
+        assert row.operation_id is None
+        assert fake.index_checks == []  # 旧 ID 由哪次请求赢得未知，不认定已显式保存
+
+        mt.process_message({"source_id": source_id})
+        row = _row(source_id)
+        assert row.status == "synced"
+        assert row.operation_id != "op-auto"
+        assert fake.index_checks == [source_id]
+        assert fake.documents == [source_id]
+
+    def test_forget_during_index_verification_keeps_tombstone(self, monkeypatch):
+        source_id = _seed(explicit=True)
+        fake = FakeClient()
+
+        def forget_during_check(*_):
+            with TestSession() as db:
+                hm.forget_source(db, "owner-1", source_id)
+                db.commit()
+            return False
+
+        fake.has_indexed_memory = forget_during_check
+        monkeypatch.setattr(mt, "_client", lambda timeout=None: fake)
+        mt.process_message({"source_id": source_id})
+        row = _row(source_id)
+        assert row.status == "forgetting"
+        assert row.operation_id == fake.retains[0][2]
+        _make_due(source_id)
+        mt.advance_forget(source_id)
+        assert _row(source_id).status == "forgotten"
+        assert fake.deleted == [source_id]
+
     def test_inflight_explicit_change_requeues_new_generation(self, monkeypatch):
         """提交后/完成前翻转 explicit：旧 op 完成不落 synced，转 pending 以
         同 document_id 用 oo-explicit 策略重提取，两轮后 synced 无重复 doc。"""

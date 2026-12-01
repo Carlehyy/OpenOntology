@@ -1,4 +1,5 @@
 import { apiClientV2 } from '@/api/client'
+import type { AxiosRequestConfig } from 'axios'
 import {
   browserLiveWsUrl,
   type BrowserCapture,
@@ -669,8 +670,16 @@ export interface MulticaProfilePayload {
 /** Hindsight 长期记忆（用户级，跨全部 SA 会话共享；删除会话不影响记忆）。
  *  旧 SuperMemory/分区/蒸馏体系已随本迭代退役。 */
 export interface MemorySettings {
+  /** 用户级开关：是否启用跨会话记忆（人人可改）。关闭后不新建来源（含手动记住）、
+   *  不参与召回；已保存的来源保留。 */
   enabled: boolean
+  /** 平台共享的自动提炼模型：全局生效，仅管理员可改（普通用户 PATCH 不得携带本字段）。
+   *  只用于从对话自动提炼；手动记住与召回不依赖它。所指配置失效时仍原样返回，
+   *  以 automatic_ready 为准。 */
   model_config_id: string | null
+  /** 自动提炼是否就绪（平台记忆模型已选型、启用且受支持）；false 时自动沉淀不写入，
+   *  显式记忆与召回不受影响。读写接口均必填返回。 */
+  automatic_ready: boolean
   /** 原生控制台地址仅向管理员提供；空值表示未配置。 */
   web_url?: string | null
 }
@@ -690,12 +699,16 @@ export interface MemoryStatus {
   last_synced_at: string | null
 }
 
-/** 记忆来源状态机：终态 synced/forgotten；中间态按 string 宽容（后端新增不破坏前端） */
+/** 记忆来源状态机：终态 synced / dead / forgotten；failed 不是终态——后台仍会带退避
+ *  自动重试，failed 与 dead 都开放人工重试；中间态按 string 宽容（后端新增不破坏前端）。
+ *  retry_wait 后端当前不产出。 */
 export type MemorySourceStatus =
   | 'synced' | 'pending' | 'submitted' | 'processing' | 'retry_wait'
-  | 'failed' | 'forgetting' | 'forgotten' | string
+  | 'failed' | 'dead' | 'forgetting' | 'forgotten' | string
 
-/** 记忆来源（SourceOut）：对话自动沉淀的已提交用户消息/助手完整 final，或手动记住/更正 */
+/** 记忆来源（SourceOut）：从已提交的用户消息自动提炼的候选、历史助手回复，
+ *  或手动记住/更正。synced 只表示处理完成，不保证产出可召回的事实。已遗忘
+ *  （forgotten）的来源正文已清除，content 为空串。 */
 export interface MemorySource {
   id: string
   /** 来源角色：user / assistant；手动记住与更正由 explicit 标记 */
@@ -974,25 +987,35 @@ export const superAssistantApi = {
 
   // Hindsight 长期记忆：设置 / 状态 / 来源 / 召回（详见 backend super_assistant memory 路由）
   memorySettings: () => apiClientV2.get<MemorySettings>('/super-assistant/memory/settings'),
-  /** 保存即交给后端能力校验（模型可用性由后端验证，前端不冒充 test） */
+  /** 保存即交给后端校验：enabled 人人可改；model_config_id（平台共享模型）仅管理员
+   *  可带，普通用户请求体不得携带该字段（后端按角色校验权限）。 */
   updateMemorySettings: (body: { enabled: boolean; model_config_id?: string | null }) =>
     apiClientV2.patch<MemorySettings>('/super-assistant/memory/settings', body),
   memoryStatus: () => apiClientV2.get<MemoryStatus>('/super-assistant/memory/status'),
   /** Hindsight 控制台一键免密：领取一次性票据的中继地址，登录由后端中继完成 */
   createMemoryConsoleEntry: () =>
     apiClientV2.post<MemoryConsoleEntry>('/super-assistant/memory/console/entry'),
-  memorySources: (params: { limit?: number; offset?: number; query?: string } = {}) =>
-    apiClientV2.get<MemorySourcePage>('/super-assistant/memory/sources', { params }),
-  searchMemory: (query: string) =>
-    apiClientV2.post<MemorySearchResult>('/super-assistant/memory/search', { query }),
-  /** 手动记住（explicit）或对既有来源追加更正（correction_of） */
-  createMemorySource: (body: { content: string; correction_of?: string }) =>
-    apiClientV2.post<MemorySource>('/super-assistant/memory/sources', body),
+  memorySources: (params: { limit?: number; offset?: number; query?: string } = {}, config?: AxiosRequestConfig) =>
+    apiClientV2.get<MemorySourcePage>('/super-assistant/memory/sources', { params, ...config }),
+  /** 按 ID 取来源详情：按当前用户鉴权，可找回分页之外的来源，也可查到已遗忘来源
+   *  （正文为空），用于确认遗忘终态。调用方传入 timeout/signal 做有界请求。 */
+  memorySource: (id: string, config?: AxiosRequestConfig) =>
+    apiClientV2.get<MemorySource>(
+      `/super-assistant/memory/sources/${encodeURIComponent(id)}`, config),
+  /** 召回：config 供调用方做有界请求与过期响应保护（timeout/signal） */
+  searchMemory: (query: string, config?: AxiosRequestConfig) =>
+    apiClientV2.post<MemorySearchResult>('/super-assistant/memory/search', { query }, config),
+  /** 手动记住（explicit）或对既有来源追加更正（correction_of）。
+   *  写接口在事务提交后会同步等待后台派发（服务端最长约 15s）才返回——调用方应传入
+   *  留有余量的 timeout；到期不代表未受理，须按 ID 核对。 */
+  createMemorySource: (body: { content: string; correction_of?: string }, config?: AxiosRequestConfig) =>
+    apiClientV2.post<MemorySource>('/super-assistant/memory/sources', body, config),
   /** 按来源忘记：异步进入 forgetting/forgotten，返回的是携带最新状态的 SourceOut */
-  deleteMemorySource: (id: string) =>
-    apiClientV2.delete<MemorySource>(`/super-assistant/memory/sources/${id}`),
-  retryMemorySource: (id: string) =>
-    apiClientV2.post<MemorySource>(`/super-assistant/memory/sources/${id}/retry`),
+  deleteMemorySource: (id: string, config?: AxiosRequestConfig) =>
+    apiClientV2.delete<MemorySource>(`/super-assistant/memory/sources/${id}`, config),
+  /** 人工重试失败来源：failed（后台仍在自动重试，可提前人工重试）与 dead（自动重试已用尽） */
+  retryMemorySource: (id: string, config?: AxiosRequestConfig) =>
+    apiClientV2.post<MemorySource>(`/super-assistant/memory/sources/${id}/retry`, undefined, config),
 
   reflectionCandidates: (status: 'pending' | 'accepted' | 'rejected' | 'all' = 'pending') =>
     apiClientV2.get<ReflectionCandidate[]>(`/super-assistant/reflection/candidates?status=${status}`),

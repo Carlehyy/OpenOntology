@@ -221,6 +221,51 @@ cd ../frontend && npx playwright test --config=playwright.stack.config.ts src/te
 HuggingFace egress 或预填 `hindsight_model_cache` 卷（见 setup.md 的
 Hindsight 节）。
 
+### Hindsight 记忆链路隔离验收
+
+两个入口，都不触碰 backend/frontend/Compose 生产代码，产物只进
+`.artifacts/hindsight-memory-acceptance/`：
+
+- `scripts/ci/verify-hindsight-memory-stack.py`：真实 Hindsight/PG/NATS
+  链路的协议与隔离验收。每轮自建 Compose 项目 `oo-hindsight-acc-<ts>`
+  （pinned 镜像，宿主端口 15432/14222/18888 被占用即拒绝起跑，绝不复用
+  或停止已存在的容器），信号/异常经精确 trap `down -v` 回收本项目全部
+  容器与卷；Hindsight 嵌入模型以 external 卷挂接既有离线缓存
+  `oo-hindsight-acceptance_hindsight_model_cache` 并强制 offline，不下载
+  模型大件；只在本轮隔离 PG 中写入合成账号、来源和默认模型设置，Hindsight
+  只删这两个账号的 bank，NATS 只删本轮 durable consumer。LLM 回调由确定性
+  中文 stub（:8000，按消息内标记生成可区分 facts）承接。
+
+  ```bash
+  cd backend && uv run python ../scripts/ci/verify-hindsight-memory-stack.py --preflight  # 只验基础设施
+  cd backend && uv run python ../scripts/ci/verify-hindsight-memory-stack.py              # 全量场景
+  ```
+
+  场景清单（exit 0=全过，1=有 FAIL）：显式速记短条目在未配置全局模型时
+  仍完成索引（document 与 state=valid 有效单元非空、可召回——显式路径
+  独立于模型）；owner-A 基线 retain/recall/forget 与完成重放幂等；A/B
+  同时可写、各自召回、A 遗忘与同源重复入队围栏对 B 无影响；短文本精确
+  保留编号（ACC-BADGE-2077）与时间（3月15日14:00）；自动来源抽取零事实
+  可以正常处理完成，召回不应出现该来源的内容；显式来源必须有非空有效单元。
+  从同一来源独立保存要保留的事实并验证新来源可召回，遗忘原来源后再次验证
+  保留的事实仍能召回，待忘记的事实消失。重放迟到的 retain 请求，验证原文档
+  不再出现。`--keep-stack` 仅调试用，用后必须手动 `down -v`。
+
+  迁移在全新隔离库创建一条未选模型的默认记录，A/B 分别通过 `enabled=True`
+  启用记忆。脚本先验证手动记住，再向默认记录配置合成提炼模型以验证自动链路。
+
+- `scripts/ci/verify-hindsight-memory-quality.py`：43 个脱敏中文质量案例
+  清单（任务续接/经验/事实时间演化/控制/隔离与边界），默认 `--list` 只做
+  结构校验与脱敏 lint，无网络、无 backend import；`--json` 导出逐例输入、
+  查询与人工评估锚点（含 A/B 并发隔离、短文本精度、抽空显式成功、
+  好/坏同源按源遗忘、迟到 retain 不复活、重复入队幂等的新增 7 例）。
+
+关键限制：本仓库无已批准的隔离真实模型工具/凭证，不读生产数据或任何
+secrets；stack 脚本的 stub 只证明协议/隔离/幂等，不证明抽取效果。真实
+模型效果验收须在隔离 staging 用批准凭证逐例执行 quality 清单并人工复核；
+可先核查本地公共可用的真实模型，但不得下载模型大件（Hindsight 嵌入模型
+一律走既有离线缓存卷）。
+
 当前没有引入 Vitest/React Testing Library。需要 DOM 的组件行为继续进入
 Playwright；这不是跳过纯逻辑单元测试的理由。
 

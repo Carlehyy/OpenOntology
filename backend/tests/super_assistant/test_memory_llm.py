@@ -1,13 +1,16 @@
 """Hindsight 记忆网关（memory_llm）专项测试。
 
 覆盖：机器鉴权（token compare_digest/空值禁用）、请求 schema（extra=forbid
-不默默丢字段）、alias→平台模型解析（fail-closed 不回退）、usage/finish_reason
-透传（截断不得伪装 stop）、并发闸门与脱敏错误，以及 validate_memory_model
-能力探针。LLM 网关一律打桩（memory_llm.gateway_chat），不发真实付费请求；
-网关自身的结构化透传在 tests/model_configs/ 单独覆盖。
+不默默丢字段）、alias→平台唯一记忆模型的解析（fail-closed 不回退；每用户
+的旧 model_config_id 不参与解析）、usage/finish_reason 透传（截断不得伪装
+stop）、并发闸门与脱敏错误，以及 validate_memory_model 能力探针与
+get_memory_model_config 可用性判定。LLM 网关一律打桩
+（memory_llm.gateway_chat），不发真实付费请求；网关自身的结构化透传在
+tests/model_configs/ 单独覆盖。
 """
 from __future__ import annotations
 
+import logging
 import threading
 from unittest.mock import patch
 
@@ -22,11 +25,16 @@ from app.model_configs.models import ModelConfig
 from app.services.auth_service import hash_password
 from app.auth.models import User
 from app.super_assistant import memory_llm
-from app.super_assistant.memory_models import SuperAssistantMemorySetting
+from app.super_assistant.memory_models import (
+    SuperAssistantMemoryModelSetting,
+    SuperAssistantMemorySetting,
+)
 
 URL = "/api/v2/super-assistant/internal/memory/v1/chat/completions"
 SERVICE_TOKEN = "unit-memory-service-token"
 ALIAS = memory_llm.MEMORY_MODEL_ALIAS  # 固定别名 oo-memory-default（compose 值）
+DEFAULT_ID = SuperAssistantMemoryModelSetting.DEFAULT_ID
+AUTH = {"Authorization": f"Bearer {SERVICE_TOKEN}"}
 
 
 # ---------------------------------------------------------------------------
@@ -81,6 +89,7 @@ def _model_config(db: Session, **overrides) -> ModelConfig:
 
 def _memory_setting(db: Session, owner_id: str, model_config_id: str | None,
                     enabled: bool = True) -> SuperAssistantMemorySetting:
+    """0157 之前的每用户模型选择（现只读不写，保留供回滚）。"""
     setting = SuperAssistantMemorySetting(
         owner_id=owner_id, enabled=enabled, model_config_id=model_config_id)
     db.add(setting)
@@ -88,12 +97,24 @@ def _memory_setting(db: Session, owner_id: str, model_config_id: str | None,
     return setting
 
 
-def _armed(db: Session, *, provider: str = "compatible", **config_overrides):
-    """owner + 启用的记忆设置 + 模型配置 三件套。"""
-    owner = _user(db)
+def _platform_model(db: Session, config: ModelConfig | None) -> None:
+    """把平台单例行指向给定模型配置；传 None 即清空（管理员未选型）。"""
+    setting = db.get(SuperAssistantMemoryModelSetting, DEFAULT_ID)
+    if setting is None:
+        db.add(SuperAssistantMemoryModelSetting(id=DEFAULT_ID, model_config_id=None))
+        db.flush()
+        setting = db.get(SuperAssistantMemoryModelSetting, DEFAULT_ID)
+    setting.model_config_id = config.id if config is not None else None
+    db.commit()
+
+
+def _armed(db: Session, *, provider: str = "compatible", **config_overrides) -> ModelConfig:
+    """平台单例行 + 模型配置两件套。模型是平台级的：除模型配置的创建人外
+    不需要任何用户，更不存在「占用该模型的用户」。"""
+    _user(db)
     config = _model_config(db, provider=provider, **config_overrides)
-    _memory_setting(db, owner.id, config.id)
-    return owner, config
+    _platform_model(db, config)
+    return config
 
 
 def _body(model: str, **overrides) -> dict:
@@ -141,6 +162,14 @@ class _GatewayStub:
         return outcome
 
 
+def _post(memory_client, body: dict):
+    """带服务凭证打桩调用网关；返回 (response, 桩)。"""
+    stub = _GatewayStub([_ok_result()])
+    with patch.object(memory_llm, "gateway_chat", stub):
+        response = memory_client.post(URL, json=body, headers=AUTH)
+    return response, stub
+
+
 # ---------------------------------------------------------------------------
 # 挂载契约
 # ---------------------------------------------------------------------------
@@ -153,18 +182,18 @@ def test_router_prefix_contract():
 
 
 # ---------------------------------------------------------------------------
-# 机器鉴权
+# 机器鉴权（token 契约不随模型归属变化）
 # ---------------------------------------------------------------------------
 
 def test_auth_missing_token_rejected(memory_client, db):
-    owner, _ = _armed(db)
+    _armed(db)
     response = memory_client.post(URL, json=_body(ALIAS))
     assert response.status_code == 401
     assert response.json()["error"]["type"] == "unauthorized"
 
 
 def test_auth_wrong_token_rejected(memory_client, db):
-    owner, _ = _armed(db)
+    _armed(db)
     response = memory_client.post(
         URL, json=_body(ALIAS),
         headers={"Authorization": "Bearer wrong-token"})
@@ -172,7 +201,7 @@ def test_auth_wrong_token_rejected(memory_client, db):
 
 
 def test_auth_empty_bearer_rejected(memory_client, db):
-    owner, _ = _armed(db)
+    _armed(db)
     response = memory_client.post(
         URL, json=_body(ALIAS),
         headers={"Authorization": "Bearer "})
@@ -190,12 +219,8 @@ def test_auth_service_disabled_when_token_unconfigured(memory_client, db, monkey
 
 
 def test_auth_valid_token_passes(memory_client, db):
-    owner, _ = _armed(db)
-    stub = _GatewayStub([_ok_result()])
-    with patch.object(memory_llm, "gateway_chat", stub):
-        response = memory_client.post(
-            URL, json=_body(ALIAS),
-            headers={"Authorization": f"Bearer {SERVICE_TOKEN}"})
+    _armed(db)
+    response, _ = _post(memory_client, _body(ALIAS))
     assert response.status_code == 200
 
 
@@ -204,203 +229,291 @@ def test_auth_valid_token_passes(memory_client, db):
 # ---------------------------------------------------------------------------
 
 def test_unknown_top_level_field_rejected(memory_client, db):
-    owner, _ = _armed(db)
+    _armed(db)
     for extra in ({"tools": []}, {"n": 1}, {"frequency_penalty": 0.5},
-                  {"user": "bank-1"}, {"model_config_id": "intruder"},
+                  {"user": "bank-1"}, {"owner_id": "intruder"},
+                  {"model_config_id": "intruder"},
                   {"base_url": "https://evil.example"}, {"api_key": "sk-ev"}):
-        response = memory_client.post(
-            URL, json={**_body(ALIAS), **extra},
-            headers={"Authorization": f"Bearer {SERVICE_TOKEN}"})
+        response, stub = _post(memory_client, {**_body(ALIAS), **extra})
         assert response.status_code == 422, extra
+        assert stub.calls == []
 
 
 def test_stream_true_explicitly_rejected(memory_client, db):
-    owner, _ = _armed(db)
-    response = memory_client.post(
-        URL, json=_body(ALIAS, stream=True),
-        headers={"Authorization": f"Bearer {SERVICE_TOKEN}"})
+    _armed(db)
+    response, stub = _post(memory_client, _body(ALIAS, stream=True))
     assert response.status_code == 400
     assert "stream" in response.json()["error"]["message"]
+    assert stub.calls == []
 
 
 def test_both_max_token_fields_rejected(memory_client, db):
-    owner, _ = _armed(db)
-    response = memory_client.post(
-        URL, json=_body(ALIAS, max_completion_tokens=64),
-        headers={"Authorization": f"Bearer {SERVICE_TOKEN}"})
+    _armed(db)
+    response, stub = _post(memory_client, _body(ALIAS, max_completion_tokens=64))
     assert response.status_code == 400
+    assert stub.calls == []
 
 
 def test_response_format_unsupported_type_rejected(memory_client, db):
-    owner, _ = _armed(db)
-    response = memory_client.post(
-        URL, json=_body(ALIAS,
-                        response_format={"type": "text"}),
-        headers={"Authorization": f"Bearer {SERVICE_TOKEN}"})
+    _armed(db)
+    response, stub = _post(memory_client, _body(ALIAS, response_format={"type": "text"}))
     assert response.status_code == 400
+    assert stub.calls == []
 
 
 def test_response_format_json_object_extra_field_rejected(memory_client, db):
-    owner, _ = _armed(db)
-    response = memory_client.post(
-        URL, json=_body(ALIAS,
-                        response_format={"type": "json_object", "schema": {}}),
-        headers={"Authorization": f"Bearer {SERVICE_TOKEN}"})
+    _armed(db)
+    response, stub = _post(memory_client, _body(
+        ALIAS, response_format={"type": "json_object", "schema": {}}))
     assert response.status_code == 400
+    assert stub.calls == []
 
 
 def test_response_format_json_schema_missing_schema_rejected(memory_client, db):
-    owner, _ = _armed(db)
-    response = memory_client.post(
-        URL, json=_body(ALIAS,
-                        response_format={"type": "json_schema",
-                                         "json_schema": {"name": "response"}}),
-        headers={"Authorization": f"Bearer {SERVICE_TOKEN}"})
+    _armed(db)
+    response, stub = _post(memory_client, _body(
+        ALIAS,
+        response_format={"type": "json_schema",
+                         "json_schema": {"name": "response"}}))
     assert response.status_code == 400
+    assert stub.calls == []
 
 
 def test_empty_messages_rejected(memory_client, db):
-    owner, _ = _armed(db)
-    response = memory_client.post(
-        URL, json=_body(ALIAS, messages=[]),
-        headers={"Authorization": f"Bearer {SERVICE_TOKEN}"})
+    _armed(db)
+    response, stub = _post(memory_client, _body(ALIAS, messages=[]))
     assert response.status_code == 422
+    assert stub.calls == []
 
 
 def test_oversized_content_rejected(memory_client, db):
-    owner, _ = _armed(db)
-    response = memory_client.post(
-        URL, json=_body(
-            ALIAS,
-            messages=[{"role": "user", "content": "x" * (memory_llm._MAX_TOTAL_CONTENT_CHARS + 1)}]),
-        headers={"Authorization": f"Bearer {SERVICE_TOKEN}"})
+    _armed(db)
+    response, stub = _post(memory_client, _body(
+        ALIAS,
+        messages=[{"role": "user", "content": "x" * (memory_llm._MAX_TOTAL_CONTENT_CHARS + 1)}]))
     assert response.status_code == 400
+    assert stub.calls == []
 
 
 def test_oversized_response_format_counts_toward_limit(memory_client, db):
     """schema 可能巨大：response_format 与 messages 合计受限，不许绕过闸门。"""
-    owner, _ = _armed(db)
-    response = memory_client.post(
-        URL, json=_body(ALIAS, response_format={
+    _armed(db)
+    response, stub = _post(memory_client, _body(
+        ALIAS, response_format={
             "type": "json_schema",
             "json_schema": {"name": "response", "schema": {
                 "x": "y" * memory_llm._MAX_TOTAL_CONTENT_CHARS}},
-        }),
-        headers={"Authorization": f"Bearer {SERVICE_TOKEN}"})
+        }))
     assert response.status_code == 400
+    assert stub.calls == []
 
 
 # ---------------------------------------------------------------------------
-# alias → 平台模型解析（fail-closed，不回退默认模型）
+# alias → 平台唯一记忆模型解析（fail-closed，不回退默认模型）
 # ---------------------------------------------------------------------------
-
-def _resolve_failures(memory_client, db, alias, stub=None):
-    stub = stub or _GatewayStub([_ok_result()])
-    with patch.object(memory_llm, "gateway_chat", stub):
-        response = memory_client.post(
-            URL, json=_body(alias),
-            headers={"Authorization": f"Bearer {SERVICE_TOKEN}"})
-    return response, stub
-
 
 def test_non_default_alias_rejected(memory_client, db):
     """仅接受固定别名 oo-memory-default；动态 owner 别名/任意模型名一律 404。"""
-    owner, _ = _armed(db)
+    _armed(db)
     for alias in ("gpt-4o", "oo-memory", "oo-memory-alice", "oo-memory-default-x"):
-        response, stub = _resolve_failures(memory_client, db, alias)
+        response, stub = _post(memory_client, _body(alias))
         assert response.status_code == 404, alias
         assert response.json()["error"]["code"] == "model_not_found"
         assert stub.calls == []
 
 
-def test_no_eligible_setting_returns_503_unconfigured(memory_client, db):
-    """无任何 enabled+已选型设置：503 配置缺失，不任意选、不回退。"""
-    _user(db)  # 用户存在但无记忆设置
-    response, stub = _resolve_failures(memory_client, db, ALIAS)
+def test_unconfigured_platform_model_returns_503(memory_client, db):
+    """管理员尚未选择平台记忆模型：503 配置缺失，不任意选、不回退。"""
+    _user(db)  # 平台有用户、也有可用模型配置，但单例行不存在
+    _model_config(db)
+    response, stub = _post(memory_client, _body(ALIAS))
+    assert response.status_code == 503
+    assert response.json()["error"]["code"] == "memory_model_unconfigured"
+    assert response.json()["error"]["type"] == "server_error"
+    assert stub.calls == []
+
+
+def test_cleared_platform_model_returns_503(memory_client, db):
+    """管理员显式清空选择（单例行存在但 model_config_id 为空）同样 503。"""
+    _user(db)
+    _model_config(db)
+    _platform_model(db, None)
+    response, stub = _post(memory_client, _body(ALIAS))
     assert response.status_code == 503
     assert response.json()["error"]["code"] == "memory_model_unconfigured"
     assert stub.calls == []
 
 
-def test_disabled_or_unselected_settings_not_eligible(memory_client, db):
-    """停用 / 未选型的设置不算候选：仍按配置缺失 503 拒绝。"""
-    disabled_owner = _user(db, "owner-disabled")
-    unselected_owner = _user(db, "owner-unselected")
-    config = _model_config(db)
-    _memory_setting(db, disabled_owner.id, config.id, enabled=False)
-    _memory_setting(db, unselected_owner.id, None)
-    response, stub = _resolve_failures(memory_client, db, ALIAS)
+def test_legacy_per_user_selections_are_not_used_without_platform_model(memory_client, db):
+    """每用户的旧选择不再是模型来源：只有旧设置、没有平台模型时仍 503。"""
+    legacy = _user(db, "legacy-owner")
+    _memory_setting(db, legacy.id, _model_config(db).id)
+    response, stub = _post(memory_client, _body(ALIAS))
     assert response.status_code == 503
     assert response.json()["error"]["code"] == "memory_model_unconfigured"
     assert stub.calls == []
 
 
-def test_multiple_eligible_settings_rejected_as_ambiguous(memory_client, db):
-    """多条 enabled+已选型设置：503 歧义，绝不任意挑一条。"""
-    owner_a = _user(db, "owner-a")
-    owner_b = _user(db, "owner-b")
-    _memory_setting(db, owner_a.id, _model_config(db, name="模型A").id)
-    _memory_setting(db, owner_b.id, _model_config(db, name="模型B").id)
-    response, stub = _resolve_failures(memory_client, db, ALIAS)
-    assert response.status_code == 503
-    assert response.json()["error"]["code"] == "memory_model_ambiguous"
-    assert stub.calls == []
+def test_conflicting_legacy_selections_do_not_make_platform_model_ambiguous(memory_client, db):
+    """模型是平台唯一的，不存在「多条设置歧义」：旧选择互相冲突也照常解析。"""
+    _memory_setting(db, _user(db, "legacy-a").id, _model_config(db, name="旧模型A").id)
+    _memory_setting(db, _user(db, "legacy-b").id, _model_config(db, name="旧模型B").id)
+    platform = _model_config(db, name="平台模型", models=["platform-model"])
+    _platform_model(db, platform)
+    response, stub = _post(memory_client, _body(ALIAS))
+    assert response.status_code == 200
+    assert stub.calls[0]["call_kwargs"]["model_config_id"] == platform.id
+    assert stub.calls[0]["call_kwargs"]["model"] == "platform-model"
 
 
-def test_setting_owner_missing_returns_503(memory_client, db):
-    """唯一候选设置的 owner 用户不存在：503 配置完整性异常。"""
-    config = _model_config(db)
-    db.add(SuperAssistantMemorySetting(owner_id="ghost-user", enabled=True,
-                                       model_config_id=config.id))
-    db.commit()
-    response, stub = _resolve_failures(memory_client, db, ALIAS)
-    assert response.status_code == 503
-    assert response.json()["error"]["code"] == "memory_owner_missing"
-    assert stub.calls == []
+def test_platform_model_needs_no_memory_setting_owner(memory_client, db):
+    """网关只认平台单例行：没有任何用户选过记忆模型也能解析（无 owner 概念）。"""
+    platform = _armed(db)
+    assert db.query(SuperAssistantMemorySetting).count() == 0
+    response, stub = _post(memory_client, _body(ALIAS))
+    assert response.status_code == 200
+    assert stub.calls[0]["call_kwargs"]["model_config_id"] == platform.id
 
 
 def test_missing_model_config_row_rejected(memory_client, db):
-    owner = _user(db)
-    _memory_setting(db, owner.id, "nonexistent-config")
-    response, stub = _resolve_failures(memory_client, db, ALIAS)
+    db.add(SuperAssistantMemoryModelSetting(
+        id=DEFAULT_ID, model_config_id="nonexistent-config"))
+    db.commit()
+    response, stub = _post(memory_client, _body(ALIAS))
     assert response.status_code == 404
+    assert response.json()["error"]["code"] == "model_not_found"
     assert stub.calls == []
 
 
 def test_disabled_model_config_rejected(memory_client, db):
-    owner = _user(db)
-    config = _model_config(db, enabled=False)
-    _memory_setting(db, owner.id, config.id)
-    response, stub = _resolve_failures(memory_client, db, ALIAS)
+    _platform_model(db, _model_config(db, enabled=False))
+    response, stub = _post(memory_client, _body(ALIAS))
+    assert response.status_code == 404
+    assert response.json()["error"]["code"] == "model_not_found"
+    assert stub.calls == []
+
+
+def test_non_llm_model_config_rejected(memory_client, db):
+    _platform_model(db, _model_config(db, config_type="ocr"))
+    response, stub = _post(memory_client, _body(ALIAS))
     assert response.status_code == 404
     assert stub.calls == []
 
 
 def test_anthropic_provider_explicitly_rejected(memory_client, db):
-    owner, _ = _armed(db, provider="anthropic")
-    response, stub = _resolve_failures(memory_client, db, ALIAS)
+    _armed(db, provider="anthropic")
+    response, stub = _post(memory_client, _body(ALIAS))
     assert response.status_code == 400
     assert response.json()["error"]["code"] == "provider_unsupported"
+    assert "anthropic" in response.json()["error"]["message"]
     assert stub.calls == []
 
 
 def test_model_loop_back_to_memory_endpoint_rejected(memory_client, db):
-    owner, _ = _armed(
+    _armed(
         db, api_base="http://backend:8000/api/v2/super-assistant/internal/memory/v1")
-    response, stub = _resolve_failures(memory_client, db, ALIAS)
+    response, stub = _post(memory_client, _body(ALIAS))
     assert response.status_code == 400
     assert response.json()["error"]["code"] == "model_loop_forbidden"
     assert stub.calls == []
 
 
 def test_undecryptable_api_key_errors_without_fallback(memory_client, db):
-    owner = _user(db)
-    config = _model_config(db, api_key_encrypted="not-a-fernet-token")
-    _memory_setting(db, owner.id, config.id)
-    response, stub = _resolve_failures(memory_client, db, ALIAS)
+    _platform_model(db, _model_config(db, api_key_encrypted="not-a-fernet-token"))
+    response, stub = _post(memory_client, _body(ALIAS))
     assert response.status_code == 500
+    assert response.json()["error"]["code"] == "model_config_error"
     assert "API Key" in response.json()["error"]["message"]
     assert stub.calls == []
+
+
+def test_resolve_call_kwargs_returns_call_kwargs_without_owner(db):
+    """解析结果是纯调用参数：模型来自平台单例行，不携带、也不伪造 owner。"""
+    config = _armed(db)
+    result = memory_llm._resolve_call_kwargs(db, ALIAS)
+    assert isinstance(result, dict)
+    assert result["model_config_id"] == config.id
+    assert result["model"] == "deepseek-chat"
+    assert result["timeout_seconds"] == memory_llm._CALL_TIMEOUT_SECONDS
+    assert result["retry_max_attempts"] == memory_llm._GATEWAY_RETRY_MAX_ATTEMPTS
+    assert not {"owner", "owner_id", "bank_id"} & set(result)
+
+
+def test_gateway_logs_attribute_by_model_config_not_owner(memory_client, db, caplog):
+    """日志按模型配置 id 归因：平台模型没有「占用者」，不得伪造 bank owner。"""
+    config = _armed(db)
+    with caplog.at_level(logging.INFO, logger="app.super_assistant.memory_llm"):
+        response, _ = _post(memory_client, _body(ALIAS))
+    assert response.status_code == 200
+    line = next(record.getMessage() for record in caplog.records
+                if record.getMessage().startswith("memory llm call "))
+    assert f"model_config={config.id}" in line
+    assert "owner=" not in line and "bank" not in line
+
+
+# ---------------------------------------------------------------------------
+# get_memory_model_config：自动沉淀写入闸门 / 状态页 / 网关共用的可用性判定
+# ---------------------------------------------------------------------------
+
+def test_get_memory_model_config_unconfigured_without_selection(db):
+    assert memory_llm.get_memory_model_config(db) is None
+    _model_config(db)
+    assert memory_llm.get_memory_model_config(db) is None
+    _platform_model(db, None)
+    assert memory_llm.get_memory_model_config(db) is None
+
+
+def test_get_memory_model_config_returns_platform_model(db):
+    config = _armed(db)
+    resolved = memory_llm.get_memory_model_config(db)
+    assert resolved is config
+    assert memory_llm.resolve_memory_model(db) == (config, None)
+    # provider 比较不区分大小写；openai 与 openai 兼容线都可用
+    for provider in ("openai", "OpenAI", "Compatible"):
+        selected = _model_config(db, name=f"模型-{provider}", provider=provider)
+        _platform_model(db, selected)
+        assert memory_llm.get_memory_model_config(db) is selected
+
+
+def test_get_memory_model_config_ignores_legacy_per_user_selection(db):
+    """旧选择的模型再合适也不会被当成平台模型（不扩大信任）。"""
+    legacy = _user(db, "legacy-owner")
+    _memory_setting(db, legacy.id, _model_config(db).id)
+    assert memory_llm.get_memory_model_config(db) is None
+
+
+@pytest.mark.parametrize("overrides", [
+    {"enabled": False},
+    {"config_type": "ocr"},
+    {"provider": "anthropic"},
+])
+def test_get_memory_model_config_rejects_unusable_model(db, overrides):
+    _platform_model(db, _model_config(db, **overrides))
+    assert memory_llm.get_memory_model_config(db) is None
+
+
+def test_get_memory_model_config_rejects_missing_model_row(db):
+    db.add(SuperAssistantMemoryModelSetting(
+        id=DEFAULT_ID, model_config_id="nonexistent-config"))
+    db.commit()
+    assert memory_llm.get_memory_model_config(db) is None
+
+
+def test_resolve_memory_model_reports_stable_failure_codes(db):
+    """失败码是网关机器契约的一部分：未配置 / 模型失效 / provider 不支持。"""
+    assert memory_llm.resolve_memory_model(db) == (None, "memory_model_unconfigured")
+    db.add(SuperAssistantMemoryModelSetting(
+        id=DEFAULT_ID, model_config_id="nonexistent-config"))
+    db.commit()
+    assert memory_llm.resolve_memory_model(db) == (None, "model_not_found")
+    _platform_model(db, _model_config(db, provider="anthropic"))
+    assert memory_llm.resolve_memory_model(db) == (None, "provider_unsupported")
+    # 失败码 → HTTP 状态/OpenAI error.type 的映射保持不变
+    assert memory_llm._MODEL_FAILURES == {
+        "memory_model_unconfigured": (503, "server_error"),
+        "model_not_found": (404, "invalid_request_error"),
+        "provider_unsupported": (400, "invalid_request_error"),
+    }
 
 
 # ---------------------------------------------------------------------------
@@ -408,7 +521,7 @@ def test_undecryptable_api_key_errors_without_fallback(memory_client, db):
 # ---------------------------------------------------------------------------
 
 def test_success_response_shape_and_gateway_passthrough(memory_client, db):
-    owner, config = _armed(db)
+    config = _armed(db)
     response_format = {
         "type": "json_schema",
         "json_schema": {
@@ -417,13 +530,8 @@ def test_success_response_shape_and_gateway_passthrough(memory_client, db):
             "schema": {"type": "object", "properties": {"ok": {"type": "boolean"}}},
         },
     }
-    stub = _GatewayStub([_ok_result()])
-    with patch.object(memory_llm, "gateway_chat", stub):
-        response = memory_client.post(
-            URL,
-            json=_body(ALIAS, response_format=response_format,
-                       seed=4242, top_p=0.9),
-            headers={"Authorization": f"Bearer {SERVICE_TOKEN}"})
+    response, stub = _post(memory_client, _body(
+        ALIAS, response_format=response_format, seed=4242, top_p=0.9))
 
     assert response.status_code == 200
     call = stub.calls[0]
@@ -458,76 +566,62 @@ def test_success_response_shape_and_gateway_passthrough(memory_client, db):
 
 
 def test_json_object_response_format_passthrough(memory_client, db):
-    owner, _ = _armed(db)
-    stub = _GatewayStub([_ok_result()])
-    with patch.object(memory_llm, "gateway_chat", stub):
-        response = memory_client.post(
-            URL,
-            json=_body(ALIAS, response_format={"type": "json_object"}),
-            headers={"Authorization": f"Bearer {SERVICE_TOKEN}"})
+    _armed(db)
+    response, stub = _post(memory_client, _body(
+        ALIAS, response_format={"type": "json_object"}))
     assert response.status_code == 200
     assert stub.calls[0]["response_format"] == {"type": "json_object"}
 
 
 def test_truncation_finish_reason_never_faked_as_stop(memory_client, db):
     """上游 length（截断）必须原样透传，Hindsight 侧据此拆分输入。"""
-    owner, _ = _armed(db)
+    _armed(db)
     stub = _GatewayStub([_ok_result(content='{"ok": tr', finish_reason="length")])
     with patch.object(memory_llm, "gateway_chat", stub):
-        response = memory_client.post(
-            URL, json=_body(ALIAS),
-            headers={"Authorization": f"Bearer {SERVICE_TOKEN}"})
+        response = memory_client.post(URL, json=_body(ALIAS), headers=AUTH)
     assert response.status_code == 200
     assert response.json()["choices"][0]["finish_reason"] == "length"
 
 
 def test_missing_finish_reason_defaults_to_stop(memory_client, db):
-    owner, _ = _armed(db)
+    _armed(db)
     result = _ok_result()
     result["finish_reason"] = None
     stub = _GatewayStub([result])
     with patch.object(memory_llm, "gateway_chat", stub):
-        response = memory_client.post(
-            URL, json=_body(ALIAS),
-            headers={"Authorization": f"Bearer {SERVICE_TOKEN}"})
+        response = memory_client.post(URL, json=_body(ALIAS), headers=AUTH)
     assert response.json()["choices"][0]["finish_reason"] == "stop"
 
 
 def test_usage_missing_returns_explicit_error_not_fake_zeros(memory_client, db):
     """运行期 usage 缺失是上游异常：显式 502，不伪造成零消耗账目。"""
-    owner, _ = _armed(db)
+    _armed(db)
     result = _ok_result()
     result["usage"] = None
     stub = _GatewayStub([result])
     with patch.object(memory_llm, "gateway_chat", stub):
-        response = memory_client.post(
-            URL, json=_body(ALIAS),
-            headers={"Authorization": f"Bearer {SERVICE_TOKEN}"})
+        response = memory_client.post(URL, json=_body(ALIAS), headers=AUTH)
     assert response.status_code == 502
     assert response.json()["error"]["code"] == "usage_missing"
 
 
 def test_usage_non_int_returns_explicit_error(memory_client, db):
-    owner, _ = _armed(db)
+    _armed(db)
     result = _ok_result()
     result["usage"] = {"inputTokens": None, "outputTokens": 3}
     stub = _GatewayStub([result])
     with patch.object(memory_llm, "gateway_chat", stub):
-        response = memory_client.post(
-            URL, json=_body(ALIAS),
-            headers={"Authorization": f"Bearer {SERVICE_TOKEN}"})
+        response = memory_client.post(URL, json=_body(ALIAS), headers=AUTH)
     assert response.status_code == 502
     assert response.json()["error"]["code"] == "usage_missing"
 
 
 def test_tool_calls_serialized_openai_style(memory_client, db):
-    owner, _ = _armed(db)
+    _armed(db)
     stub = _GatewayStub([_ok_result(tool_calls=[
         {"id": "call_1", "name": "probe", "arguments": {"q": "x"}}])])
     with patch.object(memory_llm, "gateway_chat", stub):
-        response = memory_client.post(
-            URL, json=_body(ALIAS),
-            headers={"Authorization": f"Bearer {SERVICE_TOKEN}"})
+        response = memory_client.post(URL, json=_body(ALIAS), headers=AUTH)
     message = response.json()["choices"][0]["message"]
     assert message["tool_calls"] == [{
         "id": "call_1",
@@ -541,13 +635,11 @@ def test_tool_calls_serialized_openai_style(memory_client, db):
 # ---------------------------------------------------------------------------
 
 def test_llm_error_sanitized_and_returned_as_502(memory_client, db):
-    owner, _ = _armed(db)
+    _armed(db)
     stub = _GatewayStub([LLMError(
         "upstream failed bearer sk-abcdefghijklmnop1234567890 timeout")])
     with patch.object(memory_llm, "gateway_chat", stub):
-        response = memory_client.post(
-            URL, json=_body(ALIAS),
-            headers={"Authorization": f"Bearer {SERVICE_TOKEN}"})
+        response = memory_client.post(URL, json=_body(ALIAS), headers=AUTH)
     assert response.status_code == 502
     message = response.json()["error"]["message"]
     assert "sk-abcdefghijklmnop1234567890" not in message
@@ -559,18 +651,17 @@ def test_llm_error_sanitized_and_returned_as_502(memory_client, db):
 # ---------------------------------------------------------------------------
 
 def test_concurrency_limit_fast_rejection(memory_client, db, monkeypatch):
-    owner, _ = _armed(db)
+    _armed(db)
     monkeypatch.setattr(memory_llm, "_CALL_SEMAPHORE",
                         threading.BoundedSemaphore(0))
-    response = memory_client.post(
-        URL, json=_body(ALIAS),
-        headers={"Authorization": f"Bearer {SERVICE_TOKEN}"})
+    response, stub = _post(memory_client, _body(ALIAS))
     assert response.status_code == 429
     assert response.json()["error"]["code"] == "concurrency_limit"
+    assert stub.calls == []
 
 
 # ---------------------------------------------------------------------------
-# validate_memory_model 能力探针
+# validate_memory_model 能力探针（管理员保存平台记忆模型时调用）
 # ---------------------------------------------------------------------------
 
 def test_validate_memory_model_ok(db):

@@ -113,6 +113,29 @@ def _text(content, **usage):
     return {"content": content, "tool_calls": [], "usage": usage or {}}
 
 
+def _mock_memory_dispatch(monkeypatch):
+    """NATS seam 间谍：记录 (source_id, dispatch_id)，不触网、不配置 NATS_URL。
+
+    生产路径 commit 后经 hindsight_memory.dispatch_source 调用本 seam；
+    记录即可断言派发代次与时机。
+    """
+    from app.data_channel.pipeline_tasks import dispatch as dispatch_module
+
+    sent: list = []
+    monkeypatch.setattr(
+        dispatch_module,
+        "dispatch_super_assistant_memory_sync",
+        lambda source_id, dispatch_id: sent.append((source_id, dispatch_id)),
+    )
+    return sent
+
+
+def _opt_in_memory(db, owner_id):
+    """用户显式打开跨会话记忆（默认关闭，须 opt-in）。"""
+    db.add(SuperAssistantMemorySetting(owner_id=owner_id, enabled=True))
+    db.commit()
+
+
 def test_interim_text_streams_live_and_concatenates(tmp_path, monkeypatch):
     """带 tool_calls 轮次的过程文本同样实时流出，且拼入最终内容。"""
     _, ids = _seed(tmp_path, monkeypatch, "interim")
@@ -221,10 +244,14 @@ def test_truncated_tool_call_is_not_executed(tmp_path, monkeypatch):
 
 def test_memory_save_marks_latest_user_source_for_hindsight(tmp_path, monkeypatch):
     """memory_save 新链：把最近一条用户消息标为显式记忆来源（幂等），
-    沉淀事实以用户原文为准；旧记忆库与反思候选零写入。"""
-    _, ids = _seed(
+    沉淀事实以用户原文为准；commit 后按代次令牌派发 NATS；旧记忆库与
+    反思候选零写入。"""
+    TestingSession, ids = _seed(
         tmp_path, monkeypatch, "save", user_content="请记住：我喜欢简洁的回答",
     )
+    with TestingSession() as db:
+        _opt_in_memory(db, ids["owner_id"])
+    sent = _mock_memory_dispatch(monkeypatch)
     dispatched: list = []
     monkeypatch.setattr(
         runtime, "dispatch_super_assistant_reflection",
@@ -264,6 +291,9 @@ def test_memory_save_marks_latest_user_source_for_hindsight(tmp_path, monkeypatc
         assert source.source_message_id == "user-msg-save"
         # 事实以用户原文为准，模型转述不作为事实写入
         assert source.content == "请记住：我喜欢简洁的回答"
+        # 每次 memory_save 提交后都按行内代次令牌尽力派发（重复派发由
+        # NATS Msg-Id 幂等吸收）
+        assert sent and set(sent) == {(source.id, source.dispatch_id)}
         # 旧链路零写入：无旧记忆行、无记忆/冲突候选（技能反思链不受影响：
         # 教学关键词仍照常派发 micro 反思）
         assert db.query(SuperAssistantMemory).count() == 0
@@ -298,11 +328,14 @@ def test_memory_save_memory_disabled_returns_truthful_error(tmp_path, monkeypatc
         _text("好的。"),
     ])
     monkeypatch.setattr(runtime.provider, "chat_stream", _fake_chat_stream(responses))
+    sent = _mock_memory_dispatch(monkeypatch)
     events = "".join(runtime.stream_chat(**_stream_args(ids)))
     # 如实错误（不谎报"已记住"），原因可读
     assert "跨会话记忆未启用" in events
     with TestingSession() as db:
         assert db.query(SuperAssistantMemorySource).count() == 0
+    # 关闭即无候选：commit 后也没有任何派发
+    assert sent == []
 
 
 def test_memory_save_disabled_leaves_existing_source_untouched(tmp_path, monkeypatch):
@@ -369,6 +402,117 @@ def test_memory_save_without_user_message_refuses(tmp_path, monkeypatch):
         )
 
 
+def test_memory_save_processing_source_skips_dispatch(tmp_path, monkeypatch):
+    """既有来源在 processing：memory_save 只补显式标记，不派发（在途
+    operation 由 worker 对账，不重复唤醒）。"""
+    TestingSession, ids = _seed(
+        tmp_path, monkeypatch, "saveproc", user_content="请记住交付窗口",
+    )
+    sent = _mock_memory_dispatch(monkeypatch)
+    with TestingSession() as db:
+        _opt_in_memory(db, ids["owner_id"])
+        user_message = db.get(SuperAssistantMessage, "user-msg-saveproc")
+        db.add(SuperAssistantMemorySource(
+            owner_id=ids["owner_id"],
+            source_message_id=user_message.id, version=1,
+            role="user", content=user_message.content,
+            status="processing", explicit=False,
+            conversation_id=ids["conversation_id"],
+            message_id=user_message.id,
+        ))
+        db.commit()
+
+        output = runtime._execute_builtin_tool(
+            db,
+            owner_id=ids["owner_id"],
+            conversation_id=ids["conversation_id"],
+            assistant_message_id=ids["assistant_message_id"],
+            call_kwargs={},
+            name="memory_save",
+            arguments={"content": "标记显式"},
+        )
+        payload = json.loads(output)
+        # 状态如实回显；仅 pending 才派发
+        assert payload["status"] == "processing"
+        assert payload["sourceId"]
+        db.expire_all()
+        row = db.query(SuperAssistantMemorySource).one()
+        assert row.status == "processing"
+        assert row.explicit is True
+    assert sent == []
+
+
+def test_memory_save_ephemeral_detail_blocks_write_and_dispatch(
+    tmp_path, monkeypatch,
+):
+    """本轮存在未落库远程联邦明细：memory_save 拒写长期存储，零来源零派发。"""
+    from app.super_assistant import persistence
+
+    TestingSession, ids = _seed(tmp_path, monkeypatch, "ephemeral-save")
+    sent = _mock_memory_dispatch(monkeypatch)
+    with TestingSession() as db:
+        _opt_in_memory(db, ids["owner_id"])
+        ephemeral_state = persistence.EphemeralTurnState()
+        ephemeral_state.detail_seen = True
+        output = runtime._execute_builtin_tool(
+            db,
+            owner_id=ids["owner_id"],
+            conversation_id=ids["conversation_id"],
+            assistant_message_id=ids["assistant_message_id"],
+            call_kwargs={},
+            name="memory_save",
+            arguments={"content": "把远程明细记下来"},
+            ephemeral_turn_state=ephemeral_state,
+        )
+        payload = json.loads(output)
+        assert payload["error"] == "ephemeral_detail_active"
+        assert "sourceId" not in payload
+        db.expire_all()
+        assert db.query(SuperAssistantMemorySource).count() == 0
+    assert sent == []
+
+
+def test_memory_delete_dispatches_forgetting_after_commit(tmp_path, monkeypatch):
+    """memory_delete 提交 tombstone 后按新代次令牌派发；worker 清理前
+    行保持 forgetting。"""
+    TestingSession, ids = _seed(tmp_path, monkeypatch, "deldisp")
+    sent = _mock_memory_dispatch(monkeypatch)
+    with TestingSession() as db:
+        user_message = db.get(SuperAssistantMessage, "user-msg-deldisp")
+        source = SuperAssistantMemorySource(
+            owner_id=ids["owner_id"],
+            source_message_id=user_message.id, version=1,
+            role="user", content="要被遗忘的事实",
+            status="synced", document_id="doc-deldisp",
+            conversation_id=ids["conversation_id"],
+            message_id=user_message.id,
+        )
+        db.add(source)
+        db.commit()
+        source_id, old_dispatch_id = source.id, source.dispatch_id
+
+        output = runtime._execute_builtin_tool(
+            db,
+            owner_id=ids["owner_id"],
+            conversation_id=ids["conversation_id"],
+            assistant_message_id=ids["assistant_message_id"],
+            call_kwargs={},
+            name="memory_delete",
+            arguments={"memory_id": source_id},
+        )
+        payload = json.loads(output)
+        assert payload["sourceId"] == source_id
+        assert payload["status"] == "forgetting"
+        assert payload["note"] == "已从跨会话召回中排除此来源，上游清理以来源状态为准"
+        db.expire_all()
+        row = db.get(SuperAssistantMemorySource, source_id)
+        # tombstone 先落：worker 清理并核实前保持 forgetting
+        assert row.status == "forgetting"
+        # 遗忘换新派发代次；commit 后按当前代次令牌派发（Msg-Id 幂等）
+        assert row.dispatch_id != old_dispatch_id
+        assert sent == [(source_id, row.dispatch_id)]
+
+
 def test_system_prompt_excludes_old_store_memory_and_reports_status(
     tmp_path, monkeypatch,
 ):
@@ -429,25 +573,27 @@ def test_memory_search_unconfigured_reports_state_without_network(
     assert '\\"state\\": \\"unconfigured\\"' in events
 
 
-def test_completed_answer_enqueues_assistant_source(tmp_path, monkeypatch):
-    """assistant 最终答复 complete 即入队记忆来源（逐轮自动学习）。"""
-    _, ids = _seed(tmp_path, monkeypatch, "complete")
+def test_completed_answer_persists_without_memory_candidate(
+    tmp_path, monkeypatch,
+):
+    """正常助手答复照常落库 complete，但不产生记忆候选：自动候选只来自
+    用户消息，即使个人已开启跨会话记忆。"""
+    TestingSession, ids = _seed(tmp_path, monkeypatch, "complete")
+    with TestingSession() as db:
+        _opt_in_memory(db, ids["owner_id"])
     monkeypatch.setattr(
         runtime.provider,
         "chat_stream",
         _fake_chat_stream(iter([_text("最终答复。")])),
     )
-    "".join(runtime.stream_chat(**_stream_args(ids)))
+    events = "".join(runtime.stream_chat(**_stream_args(ids)))
+    assert "event: message_end" in events
 
-    TestingSession = sessionmaker(bind=create_engine(
-        f"sqlite:///{tmp_path / 'complete.db'}", connect_args={"check_same_thread": False},
-    ))
     with TestingSession() as db:
-        sources = db.query(SuperAssistantMemorySource).all()
-        assert [(s.role, s.status, s.content) for s in sources] == [
-            ("assistant", "pending", "最终答复。"),
-        ]
-        assert sources[0].message_id == ids["assistant_message_id"]
+        assistant = db.get(SuperAssistantMessage, ids["assistant_message_id"])
+        assert assistant.status == "complete"
+        assert assistant.content == "最终答复。"
+        assert db.query(SuperAssistantMemorySource).count() == 0
 
 
 def test_completed_answer_memory_disabled_no_source(tmp_path, monkeypatch):
@@ -492,38 +638,13 @@ def test_completed_answer_empty_content_no_source(tmp_path, monkeypatch):
         assert db.query(SuperAssistantMemorySource).count() == 0
 
 
-def test_completed_answer_safe_context_capped_at_limit(tmp_path, monkeypatch):
-    """完成答复的来源 context 只存用户原话前 MAX_CONTEXT_CHARS 字符。"""
-    from app.super_assistant.hindsight_memory import MAX_CONTEXT_CHARS
-
-    long_question = "背景补充：" + "订单明细与物流节点；" * 60
-    assert len(long_question) > MAX_CONTEXT_CHARS * 3
-    _, ids = _seed(tmp_path, monkeypatch, "ctx", user_content=long_question)
-    monkeypatch.setattr(
-        runtime.provider,
-        "chat_stream",
-        _fake_chat_stream(iter([_text("结论。")])),
-    )
-    "".join(runtime.stream_chat(**_stream_args(ids)))
-
-    TestingSession = sessionmaker(bind=create_engine(
-        f"sqlite:///{tmp_path / 'ctx.db'}", connect_args={"check_same_thread": False},
-    ))
-    with TestingSession() as db:
-        (source,) = db.query(SuperAssistantMemorySource).all()
-        assert source.role == "assistant"
-        # 答复正文全文沉淀；context 仅保留安全长度的出处线索
-        assert source.content == "结论。"
-        assert source.context == long_question[:MAX_CONTEXT_CHARS]
-        assert len(source.context) == MAX_CONTEXT_CHARS
-
-
 def test_failed_round_keeps_only_user_source(tmp_path, monkeypatch):
     """异常回合不沉淀助手答复：来源只剩用户侧（send_message 已入队）。"""
     from app.super_assistant import hindsight_memory
 
     TestingSession, ids = _seed(tmp_path, monkeypatch, "errsource")
     with TestingSession() as db:
+        _opt_in_memory(db, ids["owner_id"])
         user_message = db.get(SuperAssistantMessage, "user-msg-errsource")
         hindsight_memory.enqueue_message(
             db, owner_id=ids["owner_id"],
@@ -560,6 +681,7 @@ def test_cancelled_round_keeps_only_user_source(tmp_path, monkeypatch):
 
     TestingSession, ids = _seed(tmp_path, monkeypatch, "cancelsrc")
     with TestingSession() as db:
+        _opt_in_memory(db, ids["owner_id"])
         user_message = db.get(SuperAssistantMessage, "user-msg-cancelsrc")
         hindsight_memory.enqueue_message(
             db, owner_id=ids["owner_id"],
@@ -584,8 +706,9 @@ def test_memory_delete_requires_confirmation_and_marks_forgetting(
     tmp_path, monkeypatch,
 ):
     """memory_delete 须用户确认后才执行；未确认超时 fail-closed 不遗忘，
-    执行即把来源置 forgetting（tombstone 先落）。"""
+    执行即把来源置 forgetting（tombstone 先落）并派发。"""
     TestingSession, ids = _seed(tmp_path, monkeypatch, "del")
+    sent = _mock_memory_dispatch(monkeypatch)
     monkeypatch.setattr(settings, "super_assistant_approval_timeout_seconds", 1)
     source_id = None
     with TestingSession() as db:
@@ -640,8 +763,11 @@ def test_memory_delete_requires_confirmation_and_marks_forgetting(
         payload = json.loads(output)
         assert payload["sourceId"] == source_id
         assert payload["status"] == "forgetting"
-        assert "不代表已经忘记" in payload["note"]
+        assert payload["note"] == "已从跨会话召回中排除此来源，上游清理以来源状态为准"
         assert db.get(SuperAssistantMemorySource, source_id).status == "forgetting"
+        # tombstone 提交后按当前代次令牌派发一次
+        row = db.get(SuperAssistantMemorySource, source_id)
+        assert sent == [(source_id, row.dispatch_id)]
 
 
 def test_micro_reflection_dispatched_on_explicit_intent(tmp_path, monkeypatch):

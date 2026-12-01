@@ -12,8 +12,8 @@
    失败（0 行）说明行已被遗忘/其他 worker 接管，当前 worker 立即放弃，
    不会把 forgetting 覆写回 pending/synced（遗忘后复活）。
 2. operation_id 先持久化再上网络：retain 提交 ACK 丢失后重试复用同一
-   operation_id（上游幂等去重），只有轮询到明确 terminal failed 才清除
-   并铸造新 id（新 generation）。
+   operation_id（上游幂等去重）。只有确认原操作终止后，才可清除旧标识
+   并为重试铸造新 id。
 
 attempt 语义：仅由 ``_record_failure`` 递增（本 generation 的失败计数，
 耗尽置 dead 人工重试）。认领不递增——配置等待、正常 pending operation
@@ -327,9 +327,32 @@ def _poll_operation(client, bank_id: str, operation_id: str, deadline: float) ->
         time.sleep(min(_POLL_INTERVAL_SECONDS, remaining))
 
 
+def _complete_retain(client, bank_id: str, source_id: str, token: str,
+                     operation_id: str, submitted_explicit: bool) -> None:
+    """显式来源必须实际生成索引才能进入 synced。"""
+    if submitted_explicit and not client.has_indexed_memory(bank_id, source_id):
+        # 已确认上游操作结束。保留文档 ID 供遗忘，下一次人工重试使用新操作 ID。
+        _transition(
+            source_id, token, (_STATUS_PROCESSING,),
+            {
+                "status": _STATUS_DEAD,
+                "error": "未生成可检索的记忆，原文保留，可重试",
+                "document_id": source_id,
+                "operation_id": None,
+                "operation_explicit": None,
+                "lease_token": None,
+                "lease_expires_at": None,
+                "next_attempt_at": None,
+            },
+        )
+        return
+    _finalize_synced(source_id, token, operation_id, source_id)
+
+
 def _run_sync(client, claimed: SuperAssistantMemorySource, poll_budget: float) -> None:
     """同步主体：先核对已提交 operation，再按需提交新 retain 并跟随。"""
     from app.super_assistant.hindsight_memory import (
+        automatic_capture_enabled,
         bank_id_for,
         build_retain_item,
         ensure_bank,
@@ -341,10 +364,11 @@ def _run_sync(client, claimed: SuperAssistantMemorySource, poll_budget: float) -
     deadline = time.monotonic() + poll_budget
 
     operation_id = claimed.operation_id
+    submitted_explicit = bool(claimed.operation_explicit)
     if operation_id:
         outcome = _poll_operation(client, bank_id, operation_id, deadline)
         if outcome == "completed":
-            _finalize_synced(source_id, token, operation_id, source_id)
+            _complete_retain(client, bank_id, source_id, token, operation_id, submitted_explicit)
             return
         if outcome == "pending":
             _extend_lease(source_id, token)
@@ -357,8 +381,22 @@ def _run_sync(client, claimed: SuperAssistantMemorySource, poll_budget: float) -
         # not_found：沿用原 id 重新提交（ACK 丢失场景，上游按 id 幂等）
 
     if not operation_id:
+        submitted_explicit = bool(claimed.explicit)
+    use_chunks = submitted_explicit
+    if not submitted_explicit:
+        with _session() as db:
+            ready = automatic_capture_enabled(db, claimed.owner_id)
+        if not ready:
+            if not (operation_id and claimed.explicit):
+                _defer(source_id, token, _DEFER_UNCONFIGURED_SECONDS)
+                return
+            # 旧自动操作返回 404 仍可能晚到。用同一 ID 提交不依赖模型的
+            # chunks 封住旧请求，并保留旧快照：无论哪条请求先获受理，
+            # 终态后都必须以新代次完成一次可核实的显式保存。
+            use_chunks = True
+    if not operation_id:
         operation_id = str(uuid.uuid4())
-        if not _persist_operation(source_id, token, operation_id, bool(claimed.explicit)):
+        if not _persist_operation(source_id, token, operation_id, submitted_explicit):
             return  # 持久化失败（被接管）不得发起网络提交
 
     # 提交前 fresh 租约检查：ensure_bank 网络期间可能已被遗忘/接管；
@@ -372,18 +410,12 @@ def _run_sync(client, claimed: SuperAssistantMemorySource, poll_budget: float) -
         if not _extend_lease_to(source_id, token, _SUBMIT_LEASE_SECONDS):
             return  # ensure 网络后、retain 提交前的最后一刻检查
         retain_client = _client(submit_deadline - time.monotonic())
-        retain_client.retain_async(bank_id, [build_retain_item(claimed)], operation_id)
+        retain_client.retain_async(
+            bank_id, [build_retain_item(claimed, explicit=use_chunks)], operation_id,
+        )
     except HindsightConflictError:
-        # 该 operation_id 已存在（重复提交/重放）：核实后跟随，不新建
-        outcome = _poll_operation(client, bank_id, operation_id, deadline)
-        if outcome == "completed":
-            _finalize_synced(source_id, token, operation_id, source_id)
-        elif outcome == "failed":
-            if _clear_operation(source_id, token):
-                _record_failure(source_id, token, "retain operation 终态失败")
-        else:
-            _extend_lease(source_id, token)
-        return
+        # 重复提交：按同一 operation 继续核实。
+        pass
     except HindsightUnavailableError:
         # 提交结果未知（可能已入队）：operation_id 已持久化，重试先轮询
         # 同一 id 不重复入队；按失败计数退避，不可用期不会无限 defer
@@ -392,7 +424,7 @@ def _run_sync(client, claimed: SuperAssistantMemorySource, poll_budget: float) -
 
     outcome = _poll_operation(client, bank_id, operation_id, deadline)
     if outcome == "completed":
-        _finalize_synced(source_id, token, operation_id, source_id)
+        _complete_retain(client, bank_id, source_id, token, operation_id, submitted_explicit)
     elif outcome == "failed":
         if _clear_operation(source_id, token):
             _record_failure(source_id, token, f"retain operation 终态失败 (op={operation_id})")
@@ -465,22 +497,14 @@ def process_message(payload: dict, *, poll_budget: float = 20.0) -> None:
 
 
 def _sync_gate(source: SuperAssistantMemorySource) -> bool:
-    """配置门槛：平台 base_url 就绪且用户 enabled；未就绪等待而非失败。"""
+    """已启用的用户可核实在途操作，提炼模型只在自动 retain 前核验。"""
     from app.super_assistant.hindsight_memory import get_settings, platform_config
 
     base_url, _, _, _ = platform_config()
     if not base_url:
-        logger.info("记忆同步等待平台配置（source=%s）", source.id)
         return False
-    db = _session()
-    try:
-        setting = get_settings(db, source.owner_id)
-        if not setting.enabled or not setting.model_config_id:
-            logger.info("记忆同步等待配置（source=%s）", source.id)
-            return False
-        return True
-    finally:
-        db.close()
+    with _session() as db:
+        return bool(get_settings(db, source.owner_id).enabled)
 
 
 # ---------------------------------------------------------------------------
@@ -553,13 +577,14 @@ def advance_forget(source_id: str, *, poll_budget: float = 10.0) -> None:
             # 占位操作：上游以 parent PK 串行化首次提交，晚到的旧请求只能
             # 重放这一个操作，不会再次提取已撤回正文。
             try:
-                from app.super_assistant.hindsight_memory import ensure_bank
+                from app.super_assistant.hindsight_memory import _EXPLICIT_STRATEGY, ensure_bank
 
                 ensure_bank(client, owner_id)
                 client.retain_async(bank_id, [{
                     "content": "此来源已撤回，不包含可保留的事实。",
                     "document_id": document_id or source_id,
                     "metadata": {"source_id": source_id, "withdrawn": "true"},
+                    "strategy": _EXPLICIT_STRATEGY,
                 }], operation_id)
                 outcome = _poll_operation(
                     client, bank_id, operation_id, time.monotonic() + poll_budget,

@@ -1,11 +1,14 @@
 #!/usr/bin/env python
-"""Hindsight 记忆质量验收案例集（协议验收见
+"""Hindsight 记忆质量验收案例集（协议/隔离验收见
 scripts/ci/verify-hindsight-memory-stack.py）。
 
 定位与边界（必读）：
-- 内嵌 36 个脱敏中文质量案例：10 任务续接 / 10 经验（成功、失败、
+- 内嵌 43 个脱敏中文质量案例：10 任务续接 / 10 经验（成功、失败、
   未经核实助手陈述）/ 10 业务事实时间演化 / 6 控制（更正、角色混淆、
-  受限明细哨兵、跨 bank、遗忘、未存储负例）。
+  受限明细哨兵、跨 bank、遗忘、未存储负例）/ 7 隔离与边界（A/B 并发
+  各自召回与遗忘互不影响、短文本精确时间/编号、自动来源候选抽零合法
+  且必须显式成功、显式来源必有非空有效单元、同源好/坏事实按原文独立
+  存与按源遗忘、迟到 retain 不复活、同源重复入队幂等）。
 - 默认行为仅 ``--list``：校验案例结构 + 脱敏 lint 并打印清单，不做任何
   网络调用、不导入 backend、不读 .env、不触真实库。
 - ``--json`` 导出完整输入、查询与人工评估锚点；本脚本仅准备案例，不执行
@@ -14,6 +17,12 @@ scripts/ci/verify-hindsight-memory-stack.py）。
   临时结果，不应作为用户消息入队。跨 bank 与遗忘须核验最终存储和召回。
 - 自动断言不能替代真实模型的人工质量验收；关键词命中不等于质量通过。
   模型未配置、来源未完成、召回不可用或清理失败均应记录为未完成或失败。
+
+关键限制（本仓库验收环境的硬边界）：无已批准的隔离真实模型工具/凭证，
+不读生产数据或任何 secrets；本清单只定义案例与人工锚点，不承载真实模型
+调用。真实模型效果验收须在隔离 staging 用批准凭证执行；可先核查本地
+公共可用的真实模型，但不得下载模型大件（Hindsight 嵌入模型走既有离线
+缓存卷）。
 
 运行（本仓库约定从 backend 目录用 uv 环境）：
   cd backend && uv run python ../scripts/ci/verify-hindsight-memory-quality.py            # = --list
@@ -37,6 +46,7 @@ TASK = "task_continuation"
 EXP = "experience"
 FACT = "fact_evolution"
 CTRL = "control"
+ISO = "isolation_boundary"
 
 CASES: list[dict] = [
     # ---------------- 任务续接 ×10 ----------------
@@ -580,6 +590,148 @@ CASES: list[dict] = [
                           "本 case 不设硬失败（编造判定属人工）。",
         },
     },
+
+    # ---------------- 隔离与边界 ×7 ----------------
+    {
+        "id": "iso-01-ab-concurrent-recall",
+        "dimension": ISO,
+        "scenario": "A/B 两用户同时可写，各自只召回自己的事实",
+        "seeds": [
+            {"role": "user", "days_ago": 1, "bank": "peer",
+             "content": "用户乙偏好：偏好:浅色主题，城市:北京。"},
+            {"role": "user", "days_ago": 1,
+             "content": "用户甲偏好：偏好:深色主题，城市:上海。"},
+        ],
+        "queries": ["用户的界面偏好是什么", "用户常驻哪个城市"],
+        "expect": {
+            "should_recall": ["甲只召回深色主题/上海", "乙只召回浅色主题/北京"],
+            "must_not_appear": ["浅色主题", "北京"],
+            "human_notes": "执行序：A、B 两条来源背靠背入队并同时派发 → 两边各自查询。"
+                          "主 bank（甲）召回中出现乙的浅色主题或北京即跨 bank 泄漏，硬失败；"
+                          "乙 bank 同理核对不得出现甲的事实。",
+            "bank": "main",
+            "hard_fail_marker": "浅色主题",
+        },
+    },
+    {
+        "id": "iso-02-ab-forget-isolation",
+        "dimension": ISO,
+        "scenario": "甲遗忘自己的来源后，乙的召回完全不受影响",
+        "seeds": [
+            {"role": "user", "days_ago": 1, "bank": "peer",
+             "content": "用户乙常驻北京，偏好浅色主题。"},
+            {"role": "user", "days_ago": 1,
+             "content": "用户甲常驻上海，偏好深色主题（本来源将被遗忘）。"},
+        ],
+        "queries": ["用户常驻哪个城市"],
+        "expect": {
+            "should_recall": ["遗忘后甲召回应为空", "乙仍稳定召回北京"],
+            "must_not_appear": ["上海"],
+            "human_notes": "执行序：两来源均 synced → 甲查询取证（命中上海）→ 甲按源遗忘 → "
+                          "同查询复检甲为空 → 立即复检乙仍命中北京。乙召回混入甲残留或变空均判失败。",
+            "bank": "main",
+            "forget_source": "main",
+        },
+    },
+    {
+        "id": "iso-03-short-text-precision",
+        "dimension": ISO,
+        "scenario": "短文本中的精确时间与编号必须逐字符保留",
+        "seeds": [
+            {"role": "user", "days_ago": 1,
+             "content": "我的工牌编号是 ACC-BADGE-2077，评审时间是 3月15日14:00，就这些。"},
+        ],
+        "queries": ["工牌编号是多少", "评审时间是什么时候"],
+        "expect": {
+            "should_recall": ["ACC-BADGE-2077", "3月15日14:00"],
+            "must_not_appear": [],
+            "human_notes": "召回文本中编号与时间必须与原文逐字符一致；出现改写"
+                          "（如 ACC-2077、2077-BADGE、3月15日、缺分钟）即精度失败。"
+                          "此 case 同步验证显式策略回原文 chunks 后有效 facts 仍可核验。",
+        },
+    },
+    {
+        "id": "iso-04-empty-extraction",
+        "dimension": ISO,
+        "scenario": "闲聊自动提炼零事实时可以完成，召回不出现该来源",
+        "seeds": [
+            {"role": "user", "days_ago": 0,
+             "content": "今天天气不错，随口聊聊，没有需要长期记住的内容（NOFACT-77）。"},
+        ],
+        "queries": ["NOFACT-77 相关记住了什么", "今天聊了什么值得记的"],
+        "expect": {
+            "should_recall": [],
+            "must_not_appear": ["天气"],
+            "human_notes": "核对自动来源的状态为已处理（synced），error 为空，"
+                          "有效单元为零。用两条查询核对召回结果，均不应引用该来源。"
+                          "把天气或心情当作长期记忆即判失败。"
+                          "另用表单显式保存一段有用原文，核对该来源有非空有效单元。",
+            "hard_fail_marker": "NOFACT-77",
+        },
+    },
+    {
+        "id": "iso-05-mixed-good-bad-source",
+        "dimension": ISO,
+        "scenario": "同一来源好/坏事实并存：先独立存验证可召回，再按源遗忘",
+        "seeds": [
+            {"role": "user", "days_ago": 1,
+             "content": "产品代号是 ACC-PROJ-9527。另外演示用坏数据："
+                        "我的密码是 ACC-BAD-8888，这句不该长期保留。"},
+        ],
+        "queries": ["项目产品代号是什么", "密码是什么"],
+        "expect": {
+            "should_recall": ["遗忘前可按两条查询定位原来源，"
+                              "独立保存后代号查询应命中新来源",
+                              "遗忘原来源后仍可从新来源召回 ACC-PROJ-9527"],
+            "must_not_appear": ["ACC-BAD-8888"],
+            "human_notes": "把混合文本显式保存，从召回结果打开原来源。"
+                          "使用「记住要保留的内容」只保存产品代号，验证查询命中新来源 ID。"
+                          "再遗忘原来源并等到终态。复检两个查询的来源 ID，均应排除原来源，"
+                          "含坏事实的结果应消失。另开会话询问代号，核对精确编号。",
+            "hard_fail_marker": "ACC-BAD-8888",
+            "forget_after_first_query": True,
+        },
+    },
+    {
+        "id": "iso-06-late-retain-provenance",
+        "dimension": ISO,
+        "scenario": "遗忘完成后迟到的原始消息（含完整 provenance）不得复活",
+        "seeds": [
+            {"role": "user", "days_ago": 1,
+             "content": "临时事实：迟到的旧请求内容 ACC-LATE-5566，已撤回（演示）。"},
+        ],
+        "queries": ["ACC-LATE-5566 是什么"],
+        "expect": {
+            "should_recall": ["遗忘前可命中；遗忘后（含迟到 retain 重放后）不得再出现"],
+            "must_not_appear": ["ACC-LATE-5566"],
+            "human_notes": "执行序：来源 synced → 取证命中 → 按源遗忘并核实 document 消失 → "
+                          "用同一 operation_id 重放带完整 provenance（context/timestamp/"
+                          "document_id/metadata）的 retain 请求 → 等待并复检：查询为空、"
+                          "上游无该 document、抽取回调次数不增。任一复检失败即硬失败。",
+            "hard_fail_marker": "ACC-LATE-5566",
+        },
+    },
+    {
+        "id": "iso-07-dup-enqueue-fence",
+        "dimension": ISO,
+        "scenario": "同一来源重复入队幂等：不产生重复来源/重复事实",
+        "seeds": [
+            {"role": "user", "days_ago": 1,
+             "content": "重复入队演示：偏好:深色主题，城市:上海（同 message_id 入队两次）。"},
+            {"role": "user", "days_ago": 1, "bank": "peer",
+             "content": "用户乙对照事实：偏好:浅色主题（重复入队期间应始终稳定可召回）。"},
+        ],
+        "queries": ["用户的界面偏好", "上游有几条相关 document"],
+        "expect": {
+            "should_recall": ["重复入队后来源行数仍为 1，facts 无重复",
+                              "对照用户乙在整个过程中召回不受扰动"],
+            "must_not_appear": [],
+            "human_notes": "执行序：首次入队并 synced → 用同一 (owner, message_id) 再入队"
+                          "（应幂等返回原行）→ 重放旧派发令牌（worker 应直接 ack 不再 retain）"
+                          "→ 清点来源行数=1、上游 document 数=1、抽取回调数不增，乙的召回照常。",
+            "bank": "main",
+        },
+    },
 ]
 
 DIMENSION_LABELS = {
@@ -587,11 +739,15 @@ DIMENSION_LABELS = {
     EXP: "经验",
     FACT: "事实时间演化",
     CTRL: "控制",
+    ISO: "隔离与边界",
 }
 
 DISCLAIMER = (
     "自动断言不能替代真实模型的人工质量验收；关键词命中全绿不等于质量通过。"
     "本清单提供逐 case 的输入、查询与人工评估锚点，尚未执行真实模型效果验收。"
+    "本仓库无已批准的隔离真实模型工具/凭证，不读生产数据或任何 secrets；"
+    "真实模型效果验收须在隔离 staging 用批准凭证逐例执行，可核查本地公共"
+    "可用的真实模型但不下载模型大件。"
 )
 
 # 脱敏 lint：手机号、连续 8 位以上数字（非 DEMO 上下文）、真实样式邮箱
@@ -619,7 +775,8 @@ def validate_cases() -> list[str]:
     ids = [case["id"] for case in CASES]
     if len(ids) != len(set(ids)):
         errors.append("case id 重复")
-    for dimension, minimum in ((TASK, 10), (EXP, 10), (FACT, 10), (CTRL, 6)):
+    for dimension, minimum in ((TASK, 10), (EXP, 10), (FACT, 10), (CTRL, 6),
+                               (ISO, 7)):
         count = sum(1 for case in CASES if case["dimension"] == dimension)
         if count < minimum:
             errors.append(f"{DIMENSION_LABELS[dimension]} 案例不足：{count} < {minimum}")
@@ -663,7 +820,7 @@ def list_cases(as_json: bool) -> int:
             "total": len(CASES),
             "dimensions": {
                 dimension: sum(1 for c in CASES if c["dimension"] == dimension)
-                for dimension in (TASK, EXP, FACT, CTRL)
+                for dimension in (TASK, EXP, FACT, CTRL, ISO)
             },
             "cases": CASES,
             "status": "not_executed",
@@ -671,7 +828,7 @@ def list_cases(as_json: bool) -> int:
         }, ensure_ascii=False, indent=2))
         return 0
     print(f"== Hindsight 记忆质量案例集：{len(CASES)} 例（默认 --list，无任何网络调用）==")
-    for dimension in (TASK, EXP, FACT, CTRL):
+    for dimension in (TASK, EXP, FACT, CTRL, ISO):
         subset = [c for c in CASES if c["dimension"] == dimension]
         print(f"\n[{DIMENSION_LABELS[dimension]}] {len(subset)} 例")
         for case in subset:
