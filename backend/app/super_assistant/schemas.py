@@ -701,8 +701,8 @@ class MulticaProfilesOut(BaseModel):
 
 
 class MulticaTaskCardOut(BaseModel):
-    # 任务卡片（列表项 / 详情 / 子任务共用）：只放行上游 IssueResponse 的
-    # 安全展示字段，不透出原始 JSON。id 为上游不可变 UUID。
+    # 任务卡片（列表项 / 详情 / 子任务 / 跨列移动的响应共用）：只放行上游
+    # IssueResponse 的安全展示字段，不透出原始 JSON。id 为上游不可变 UUID。
     id: str
     identifier: str
     title: str
@@ -722,6 +722,10 @@ class MulticaTaskCardOut(BaseModel):
     project_name: str | None = None
     due_date: str | None = None
     updated_at: str | None = None
+    # 任务自身在上游的版本（与查询参数里配置来源的 revision 无关）。跨列移动
+    # 原样回传为 expected_revision，避免覆盖他人在 multica 的更新。上游缺失或
+    # 给出无法识别的值时为 null：此时前端不提供移动，绝不猜测一个数字。
+    issue_revision: int | None = Field(default=None, ge=1)
 
 
 class MulticaTaskDetailOut(MulticaTaskCardOut):
@@ -771,6 +775,48 @@ class MulticaTaskErrorOut(BaseModel):
     # 任务中心读路径的错误体：{code, message}，不含上游原文与凭据
     code: str
     message: str
+
+
+# 任务中心的六个原生列。列表按列筛选与跨列移动的目标共用这一处定义：
+# cancelled 与工作区自定义状态可以显示，但不是本契约支持的移动目标。
+MulticaTaskLane = Literal[
+    "backlog", "todo", "in_progress", "in_review", "blocked", "done",
+]
+
+
+class MulticaTaskStatusUpdate(BaseModel):
+    # PATCH /multica/tasks/{id}/status：只提交目标列与任务版本。位置、相邻
+    # 卡片、指派、运行/交接开关一律不存在，额外字段直接 422。
+    model_config = ConfigDict(extra="forbid")
+
+    status: MulticaTaskLane
+    # 卡片上的 issue_revision。严格整数且 >= 1：钉扎的原生任务版本自 1 起，
+    # 0、字符串、浮点与布尔都不是版本。
+    expected_revision: int = Field(ge=1, strict=True)
+
+
+class MulticaTaskCommentCreate(BaseModel):
+    # POST /multica/tasks/{id}/comments：只提交评论文本。作者由 multica 按
+    # 实际凭据署名，附件、类型、父评论、运行指令等字段一律不存在。
+    model_config = ConfigDict(extra="forbid")
+
+    # 钉扎的 v0.11.0 对成员评论没有原生长度上限；4000 是平台自定上限，按
+    # 去除首尾空白后的文本计数。
+    content: str = Field(min_length=1, max_length=4000)
+
+    @field_validator("content", mode="before")
+    @classmethod
+    def trim(cls, value: Any) -> Any:
+        # 先去空白再计长度：上限按真正发出去的文本计数，纯空白即为空。
+        return value.strip() if isinstance(value, str) else value
+
+    @field_validator("content")
+    @classmethod
+    def postable_as_is(cls, value: str) -> str:
+        # 发出的内容必须与草稿逐字一致，而上游会静默丢弃 NUL 字节：在发出前拒绝。
+        if "\x00" in value:
+            raise ValueError("评论内容不能包含 NUL 字符")
+        return value
 
 
 class MemoryCreate(BaseModel):

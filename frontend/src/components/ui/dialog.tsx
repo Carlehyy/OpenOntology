@@ -95,6 +95,7 @@ function DialogHeader({
   className,
   icon,
   iconClassName,
+  actions,
   children,
   ...props
 }: React.HTMLAttributes<HTMLDivElement> & {
@@ -104,6 +105,8 @@ function DialogHeader({
       40px，标题行中心仍与图标盒中心重合 */
   icon?: React.ReactNode
   iconClassName?: string
+  /** 右侧操作，与文字列分开，仍保留关闭按钮安全区。 */
+  actions?: React.ReactNode
 }) {
   // children 始终进入同一个文字列：无图标时若把 DialogTitle 与 DialogDescription
   // 直接平铺成 flex 子项，标题会与描述并排（描述被挤成窄列）。
@@ -119,7 +122,8 @@ function DialogHeader({
           {icon}
         </div>
       )}
-      <div className="min-w-0">{children}</div>
+      <div className={cn('min-w-0', actions && 'flex-1')}>{children}</div>
+      {actions && <div className="shrink-0">{actions}</div>}
     </div>
   )
 }

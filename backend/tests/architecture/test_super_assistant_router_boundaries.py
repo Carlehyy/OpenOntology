@@ -354,12 +354,14 @@ DELEGATES = {
         "multica_service",
         "list_config_workspaces",
     ),
-    # 任务中心只读端点只挂在 multica.py 子路由（与多 profile 端点同约定，
-    # 不经 router.py 再导出）；签名稳定性由 tests/super_assistant/
+    # 任务中心端点只挂在 multica.py 子路由（与多 profile 端点同约定，不经
+    # router.py 再导出）；签名稳定性由 tests/super_assistant/
     # test_multica_tasks.py 守卫。
     "list_multica_tasks": ("multica_tasks", "list_tasks"),
     "get_multica_task": ("multica_tasks", "get_task"),
     "list_multica_task_comments": ("multica_tasks", "list_task_comments"),
+    "update_multica_task_status": ("multica_tasks", "update_task_status"),
+    "create_multica_task_comment": ("multica_tasks", "create_task_comment"),
     "list_memories": ("memory_service", "list_memories"),
     "create_memory": ("memory_service", "create_memory"),
     "update_memory": ("memory_service", "update_memory"),
@@ -773,12 +775,14 @@ def test_super_assistant_openapi_matches_pre_extraction_baseline():
     }
     assert {path: set(value) for path, value in all_paths.items()
             if path.startswith(f"{prefix}/weknora/mcp-")} == weknora_operations
-    # multica 任务中心只读（multica.py 子路由）固定为 3 条 GET 路径；它们
-    # 留在下方基线哈希内。
+    # multica 任务中心（multica.py 子路由）固定为 3 条 GET 读路径，加任务中心
+    # 仅有的两种写入：跨列改状态的 PATCH 与新增评论的 POST；它们留在下方
+    # 基线哈希内。
     multica_task_operations = {
         f"{prefix}/multica/tasks": {"get"},
         f"{prefix}/multica/tasks/{{issue_id}}": {"get"},
-        f"{prefix}/multica/tasks/{{issue_id}}/comments": {"get"},
+        f"{prefix}/multica/tasks/{{issue_id}}/comments": {"get", "post"},
+        f"{prefix}/multica/tasks/{{issue_id}}/status": {"patch"},
     }
     assert {path: set(value) for path, value in all_paths.items()
             if path.startswith(f"{prefix}/multica/tasks")} == multica_task_operations
@@ -863,10 +867,14 @@ def test_super_assistant_openapi_matches_pre_extraction_baseline():
     # multica_entry.py 子路由）；profile 输出新增 sso_entry 标记。
     # multica 任务中心只读新增 /multica/tasks、/multica/tasks/{issue_id} 与
     # /multica/tasks/{issue_id}/comments 各 1 个 GET 共 3 个操作（3 条路径，
-    # multica.py 子路由）。既有路由 OpenAPI 逐字节不变：剔除这 3 条路径后
-    # 的哈希仍为 0f780ab8…（104 条路径 / 134 个操作）。
-    assert len(paths) == 107
-    assert sum(len(item) for item in paths.values()) == 137
+    # multica.py 子路由）。
+    # 任务中心写入（跨列改状态与新增评论）新增 /multica/tasks/{issue_id}/status
+    # 的 PATCH 与 /multica/tasks/{issue_id}/comments 的 POST 共 2 个操作（1 条
+    # 新路径，multica.py 子路由）；卡片响应新增可空的 issue_revision。既有路由
+    # OpenAPI 逐字节不变：剔除这 2 个操作后的哈希仍为 971e6f6a…（107 条路径 /
+    # 137 个操作）。
+    assert len(paths) == 108
+    assert sum(len(item) for item in paths.values()) == 139
     assert hashlib.sha256(payload).hexdigest() == (
-        "971e6f6a915c46a7975bf08dc550c2b4ac47cc41311dc0d9abb16857ab03097e"
+        "3ecf5dc6a39460b0e2f0efc459556f5c234a2cdcc149f3354094196cb25b322c"
     )

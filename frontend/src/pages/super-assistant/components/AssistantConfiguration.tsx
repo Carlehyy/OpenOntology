@@ -41,9 +41,11 @@ export { errorText }
 // 薄封装 ui/dialog：统一配置域弹层的头部与尺寸语言；
 // 遮罩、Esc 关闭与焦点管理交给 Radix，不再自绘 fixed 弹层和焦点陷阱。
 // （外部集成弹层等同语言复用，故导出）
-export function DialogShell({ title, description, size = 'default', onClose, children, contentClassName, onOpenAutoFocus, onCloseAutoFocus, onEscapeKeyDown, onInteractOutside, icon, open = true }: {
+export function DialogShell({ title, description, size = 'default', onClose, children, contentClassName, onOpenAutoFocus, onCloseAutoFocus, onEscapeKeyDown, onInteractOutside, icon, headerAction, dismissible, open = true }: {
   title: string
   description?: string
+  headerAction?: React.ReactNode
+  dismissible?: boolean
   size?: 'default' | 'large' | 'wide' | 'xwide'
   onClose: () => void
   children: React.ReactNode
@@ -78,12 +80,15 @@ export function DialogShell({ title, description, size = 'default', onClose, chi
       <DialogContent
         onOpenAutoFocus={onOpenAutoFocus}
         onCloseAutoFocus={onCloseAutoFocus}
+        dismissible={dismissible}
+        {...(!description ? { 'aria-describedby': undefined } : {})}
         {...(onEscapeKeyDown ? { onEscapeKeyDown } : {})}
         {...(onInteractOutside ? { onInteractOutside } : {})}
         className={`flex flex-col overflow-hidden p-0 ${sizeClass} ${contentClassName ?? ''}`}
       >
         <DialogHeader
           icon={icon}
+          actions={headerAction}
           className="mb-0 shrink-0 border-b border-[var(--color-border)] px-5 py-4 pr-14"
         >
           <div>

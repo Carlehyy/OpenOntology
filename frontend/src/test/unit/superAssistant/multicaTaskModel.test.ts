@@ -3,10 +3,11 @@ import { describe, it } from 'node:test'
 import type { MulticaProfile, MulticaProfilesResult, MulticaTaskCard, MulticaTaskCommentsPage, MulticaTaskPage } from '../../../api/superAssistant.ts'
 import {
   MULTICA_TASKS_QUERY_KEY, STALE_ISSUE_NOTICE, TASKS_BOARD_LOCATION, TASK_STATUSES, TASK_STATUS_LABEL,
-  isTaskOverdue, mergeCommentPages, mergeTaskPages, multicaTasksLocation, multicaTasksOwnerKey, multicaTasksQueryKey,
+  isMulticaTaskStatus, isTaskOverdue, mergeCommentPages, mergeTaskPages, multicaTasksLocation, multicaTasksOwnerKey, multicaTasksQueryKey,
   nextCommentCursor, nextTaskPageParam, resolveMulticaOpenUrl, resolveRequestedIssue, resolveTaskScope,
-  sameMulticaTasksLocation, taskAssigneeText, taskDateOnly, taskFailure, taskPriorityLabel, taskPriorityTone, taskProjectText, taskStatusLabel,
-  writeMulticaTasksLocation, type MulticaTasksLocation,
+  sameMulticaTasksLocation, taskAssigneeText, taskCardAssigneeText, taskDateOnly, taskFailure, taskIssueRevision,
+  taskPriorityLabel, taskPriorityTone, taskProjectText, taskStatusLabel,
+  taskWriteFailure, writeMulticaTasksLocation, type MulticaTasksLocation,
 } from '../../../pages/super-assistant/multicaTaskModel.ts'
 
 const profile = (overrides: Partial<MulticaProfile> = {}): MulticaProfile => ({
@@ -246,6 +247,32 @@ describe('taskFailure：结构化错误归一', () => {
   })
 })
 
+describe('任务写入：目标列、任务版本与失败反馈', () => {
+  it('只认六列与正安全整数版本，配置版本不能代替任务版本', () => {
+    assert.equal(TASK_STATUSES.every(isMulticaTaskStatus), true)
+    for (const status of ['custom', 'cancelled', 'TODO', '']) assert.equal(isMulticaTaskStatus(status), false)
+    for (const value of [undefined, null, 0, -1, 2.5, Number.MAX_SAFE_INTEGER + 1]) {
+      assert.equal(taskIssueRevision({ issue_revision: value }), null)
+    }
+    assert.equal(taskIssueRevision({ issue_revision: 7 }), 7)
+  })
+
+  it('区分明确拒绝、并发冲突、来源变化与结果未知，不展示错误原文', () => {
+    const result = (code: string, status = 409) => taskWriteFailure({ detail: { code, message: 'do not render' }, status })
+    assert.equal(result('MULTICA_TASK_ISSUE_CONFLICT').kind, 'issue-conflict')
+    assert.equal(result('MULTICA_TASK_SOURCE_CHANGED').kind, 'source-changed')
+    assert.equal(result('MULTICA_TASK_SOURCE_CHANGED_AFTER_WRITE').kind, 'source-changed-after-write')
+    assert.equal(result('MULTICA_TASK_WRITE_REJECTED').kind, 'rejected')
+    assert.equal(result('MULTICA_TASK_WRITE_FORBIDDEN', 403).kind, 'forbidden')
+    assert.equal(result('MULTICA_TASK_UPSTREAM_ERROR', 502).kind, 'preflight-failed')
+    assert.equal(result('MULTICA_TASK_WRITE_OUTCOME_UNKNOWN', 502).kind, 'unknown')
+    assert.equal(result('unrecognized', 504).kind, 'unknown')
+    assert.equal(taskWriteFailure(new Error('connection closed')).kind, 'unknown')
+    assert.equal(result('unrecognized', 422).kind, 'rejected')
+    assert.doesNotMatch(result('MULTICA_TASK_WRITE_REJECTED').text, /do not render/)
+  })
+})
+
 describe('resolveMulticaOpenUrl：在 Multica 打开', () => {
   it('后端下发的任务直达地址通过校验时优先使用', () => {
     assert.deepEqual(resolveMulticaOpenUrl('https://multica.example.com/w/ws/issues/TEAM-1', profile()), { url: 'https://multica.example.com/w/ws/issues/TEAM-1', target: 'issue' })
@@ -306,6 +333,15 @@ describe('展示辅助', () => {
     assert.equal(taskDateOnly(' 2026-11-30 '), '2026-11-30')
     assert.equal(taskDateOnly('2026-11-30T00:00:00Z'), null)
     assert.equal(taskDateOnly(null), null)
+  })
+
+  it('卡片直接显示实际指派类型，不用项目、未知类型或任务状态推断团队', () => {
+    assert.equal(taskCardAssigneeText({ assignee_type: 'squad', assignee_name: ' 值班组 ' }), '小队：值班组')
+    assert.equal(taskCardAssigneeText({ assignee_type: 'agent', assignee_name: '整理员' }), '智能体：整理员')
+    assert.equal(taskCardAssigneeText({ assignee_type: 'member', assignee_name: '张三' }), '成员：张三')
+    assert.equal(taskCardAssigneeText({ assignee_type: 'squad', assignee_id: 's-1' }), '小队：已分配，名称不可用')
+    assert.equal(taskCardAssigneeText({ assignee_type: 'project', assignee_id: 'p-1' }), '负责人：已分配，名称不可用')
+    assert.equal(taskCardAssigneeText({ assignee_type: 'agent' }), '未分配')
   })
 
   it('负责人与项目：名称、已分配但名称未解析、未分配三态区分，不把未解析说成未分配', () => {

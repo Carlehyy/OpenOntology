@@ -1,19 +1,23 @@
-import { Fragment, useEffect, useId, useMemo, useRef, type ReactNode } from 'react'
-import { useInfiniteQuery, useQuery } from '@tanstack/react-query'
+import { Fragment, useEffect, useId, useLayoutEffect, useMemo, useRef, useState, type FormEvent, type ReactNode } from 'react'
+import { useInfiniteQuery, useQuery, useQueryClient, type InfiniteData } from '@tanstack/react-query'
 import { ArrowLeft, ExternalLink } from 'lucide-react'
+import { toast } from 'sonner'
 import ReactMarkdown, { type Components } from 'react-markdown'
 import remarkGfm from 'remark-gfm'
 import {
   superAssistantApi,
   type MulticaProfile,
+  type MulticaTaskCommentsPage,
   type MulticaTaskDetail as MulticaTaskDetailData,
 } from '@/api/superAssistant'
+import { Alert } from '@/components/ui/Alert'
 import { Badge } from '@/components/ui/Badge'
 import { Button } from '@/components/ui/Button'
 import { formatDate, formatDateTime } from '@/utils/datetime'
 import {
-  isTaskOverdue, mergeCommentPages, multicaTasksQueryKey, nextCommentCursor, resolveMulticaOpenUrl,
-  taskAssigneeText, taskDateOnly, taskFailure, taskPriorityLabel, taskPriorityTone, taskProjectText, taskStatusLabel,
+  TASK_COMMENT_MAX_LENGTH, isSavedTaskComment, isTaskOverdue, mergeCommentPages, multicaTasksQueryKey,
+  nextCommentCursor, resolveMulticaOpenUrl, taskAssigneeText, taskDateOnly, taskFailure, taskPriorityLabel,
+  taskPriorityTone, taskProjectText, taskStatusLabel, taskWriteFailure, taskWriteProblem,
 } from '../multicaTaskModel'
 import { assistantMarkdownComponents } from './AssistantConversation'
 import MulticaTaskProblemAlert, { TASK_TOUCH_BUTTON } from './MulticaTaskProblemAlert'
@@ -71,10 +75,43 @@ const taskDate = (value: string | null | undefined): string | null =>
 
 // ---------- 评论：首页为最新一段，「加载更早评论」向更早翻页 ----------
 
-function TaskComments({ ownerId, profile, issueId }: { ownerId: string; profile: MulticaProfile; issueId: string }) {
+interface CommentActions {
+  beginWrite: () => boolean
+  endWrite: () => void
+  isCurrentSource: () => boolean
+  reportSourceChange: (problem: ReturnType<typeof taskWriteFailure>) => void
+  writing: boolean
+  disabled: boolean
+}
+
+function TaskComments({ ownerId, profile, issueId, actions }: {
+  ownerId: string
+  profile: MulticaProfile
+  issueId: string
+  actions?: CommentActions
+}) {
   const headingId = useId()
+  const inputId = useId()
+  const helpId = useId()
+  const mounted = useRef(false)
+  const queryClient = useQueryClient()
+  const [draft, setDraft] = useState('')
+  const [writeProblem, setWriteProblem] = useState<ReturnType<typeof taskWriteFailure> | null>(null)
+  const [reloadedForReview, setReloadedForReview] = useState(false)
+  const [checked, setChecked] = useState(false)
+  const trimmed = draft.trim()
+  const draftError = [...trimmed].length > TASK_COMMENT_MAX_LENGTH ? `评论不能超过 ${TASK_COMMENT_MAX_LENGTH} 个字符。`
+    : trimmed.includes('\0') ? '评论包含不可用字符。' : null
+  const outcomeUnknown = writeProblem?.kind === 'unknown' || writeProblem?.kind === 'source-changed-after-write'
+
+  useLayoutEffect(() => {
+    mounted.current = true
+    return () => { mounted.current = false }
+  }, [])
+
+  const commentsKey = multicaTasksQueryKey(ownerId, 'comments', profile.id, profile.revision, issueId)
   const comments = useInfiniteQuery({
-    queryKey: multicaTasksQueryKey(ownerId, 'comments', profile.id, profile.revision, issueId),
+    queryKey: commentsKey,
     queryFn: ({ pageParam, signal }) => superAssistantApi.multicaTaskComments(issueId, {
       profile_id: profile.id,
       revision: profile.revision,
@@ -90,6 +127,50 @@ function TaskComments({ ownerId, profile, issueId }: { ownerId: string; profile:
   const problem = comments.error ? taskFailure(comments.error) : null
   const firstPageFailed = comments.isLoadingError && problem !== null
   const morePageFailed = comments.isFetchNextPageError && problem !== null
+
+  const submitComment = async (event: FormEvent<HTMLFormElement>) => {
+    event.preventDefault()
+    if (!actions || actions.disabled || !trimmed || draftError || (outcomeUnknown && !checked) || !actions.beginWrite()) return
+    setWriteProblem(null)
+    setReloadedForReview(false)
+    setChecked(false)
+    try {
+      const saved = await superAssistantApi.createMulticaTaskComment(issueId, { profile_id: profile.id, revision: profile.revision }, trimmed)
+      if (!actions.isCurrentSource()) {
+        actions.reportSourceChange(taskWriteProblem('source-changed-after-write'))
+        return
+      }
+      if (!mounted.current) return
+      if (!isSavedTaskComment(saved)) {
+        setWriteProblem(taskWriteProblem('unknown'))
+        return
+      }
+      setDraft('')
+      // 已确认的评论可立即展示；读取窗口可能已经含同一 ID，不能重复插入。
+      await queryClient.cancelQueries({ queryKey: commentsKey, exact: true })
+      if (!mounted.current || !actions.isCurrentSource()) return
+      queryClient.setQueryData<InfiniteData<MulticaTaskCommentsPage>>(commentsKey, previous => {
+        if (!previous?.pages.length || previous.pages.some(page => page.items.some(comment => comment.id === saved.id))) return previous
+        const [latest, ...older] = previous.pages
+        return { ...previous, pages: [{ ...latest, items: [...latest.items, saved] }, ...older] }
+      })
+      toast.success('评论已在 Multica 保存')
+      void queryClient.invalidateQueries({ queryKey: commentsKey, exact: true })
+      void queryClient.invalidateQueries({ queryKey: multicaTasksQueryKey(ownerId, 'task', profile.id, profile.revision, issueId), exact: true })
+    } catch (error) {
+      const failure = taskWriteFailure(error)
+      if (failure.kind === 'source-changed' || failure.kind === 'source-changed-after-write') actions.reportSourceChange(failure)
+      else if (!actions.isCurrentSource()) actions.reportSourceChange(taskWriteProblem('source-changed-after-write'))
+      if (mounted.current && actions.isCurrentSource()) setWriteProblem(failure)
+    } finally {
+      actions.endWrite()
+    }
+  }
+
+  const checkComments = async () => {
+    const result = await comments.refetch()
+    if (result.isSuccess && mounted.current && actions?.isCurrentSource()) setReloadedForReview(true)
+  }
 
   let body: ReactNode
   if (comments.isLoading) {
@@ -157,17 +238,61 @@ function TaskComments({ ownerId, profile, issueId }: { ownerId: string; profile:
         </div>
       )}
       {body}
+      {actions && (
+        <form className="mt-4 space-y-2 border-t border-border pt-3" onSubmit={event => void submitComment(event)}>
+          <label htmlFor={inputId} className="block text-sm font-medium text-foreground">新增评论</label>
+          <textarea
+            id={inputId}
+            rows={3}
+            value={draft}
+            onChange={event => setDraft(event.currentTarget.value)}
+            readOnly={actions.writing || (outcomeUnknown && !checked)}
+            aria-describedby={helpId}
+            aria-invalid={!!draftError}
+            className="block w-full resize-y rounded-lg border border-input bg-background px-3 py-2 text-sm leading-6 text-foreground focus-visible:border-ring focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
+          />
+          <p id={helpId} className="text-xs leading-5 text-muted-foreground">Multica 会按当前凭据署名，评论可能发送通知或唤起负责人。</p>
+          {draftError && <p role="alert" className="text-xs text-destructive">{draftError}</p>}
+          {writeProblem && (
+            <Alert variant="warning" role="alert">
+              <p>{writeProblem.text}</p>
+              {outcomeUnknown && (
+                <div className="mt-2 space-y-1">
+                  <Button type="button" size="sm" variant="outline" className={TASK_TOUCH_BUTTON}
+                    loading={comments.isRefetching} disabled={actions.disabled} onClick={() => void checkComments()}>
+                    重新读取评论
+                  </Button>
+                  {reloadedForReview && (
+                    <label className="flex items-start gap-2 text-sm">
+                      <input type="checkbox" checked={checked} onChange={event => setChecked(event.currentTarget.checked)}
+                        className="mt-1 accent-primary focus-visible:ring-2 focus-visible:ring-ring" />
+                      我已核对评论，仍需提交这条草稿
+                    </label>
+                  )}
+                </div>
+              )}
+            </Alert>
+          )}
+          <div className="flex justify-end">
+            <Button type="submit" size="sm" className={TASK_TOUCH_BUTTON} loading={actions.writing}
+              disabled={actions.disabled || !trimmed || !!draftError || (outcomeUnknown && !checked)}>
+              发表评论
+            </Button>
+          </div>
+        </form>
+      )}
     </section>
   )
 }
 
 // ---------- 详情正文 ----------
 
-function TaskDetailBody({ detail, profile, now, ownerId, onOpenTask }: {
+function TaskDetailBody({ detail, profile, now, ownerId, commentActions, onOpenTask }: {
   detail: MulticaTaskDetailData
   profile: MulticaProfile
   now: Date
   ownerId: string
+  commentActions?: CommentActions
   /** 父任务/子任务跳转：同一弹窗内切换详情（只传任务 UUID，位置仍由当前生效 profile 定位） */
   onOpenTask: (issueId: string) => void
 }) {
@@ -220,8 +345,8 @@ function TaskDetailBody({ detail, profile, now, ownerId, onOpenTask }: {
   ]
 
   return (
-    <article className="mx-auto grid max-w-5xl grid-cols-1 gap-5 md:grid-cols-[minmax(0,1fr)_15rem] md:items-start">
-      <header className="min-w-0 space-y-2 md:col-span-2">
+    <article className="mx-auto grid max-w-5xl grid-cols-1 gap-5 md:min-h-0 md:w-full md:flex-1 md:grid-cols-[minmax(0,1fr)_15rem] md:grid-rows-[auto_minmax(0,1fr)] md:px-5 md:pt-5">
+      <header className="min-w-0 space-y-2 md:col-span-2 md:max-h-[25dvh] md:overflow-y-auto">
         {detail.identifier && <p className="font-mono text-xs leading-5 text-muted-foreground">{detail.identifier}</p>}
         <h2 className="break-words text-lg font-semibold leading-7 text-foreground" data-multica-task-title>
           {detail.title?.trim() || '未命名任务'}
@@ -233,18 +358,22 @@ function TaskDetailBody({ detail, profile, now, ownerId, onOpenTask }: {
         </div>
       </header>
       {/* 手机：属性紧跟标题（紧凑单列），正文在后；桌面：属性固定右栏 */}
-      <aside aria-labelledby={propertiesId} className="order-1 min-w-0 md:sticky md:top-0 md:order-2 md:rounded-xl md:border md:border-border md:p-3">
-        <h3 id={propertiesId} className="mb-2 text-xs font-medium text-muted-foreground">属性</h3>
-        <dl className="grid grid-cols-[auto_minmax(0,1fr)] gap-x-3 gap-y-1.5 text-xs leading-5">
-          {properties.map(row => (
-            <Fragment key={row.key}>
-              <dt className="text-muted-foreground">{row.label}</dt>
-              <dd className="min-w-0 break-words text-foreground" data-multica-task-property={row.key}>{row.value}</dd>
-            </Fragment>
-          ))}
-        </dl>
+      <aside aria-labelledby={propertiesId} data-multica-task-properties
+        className="order-1 min-w-0 md:order-2 md:flex md:min-h-0 md:flex-col md:pb-5">
+        <div className="md:min-h-0 md:overflow-y-auto md:overscroll-contain md:rounded-xl md:border md:border-border md:p-3">
+          <h3 id={propertiesId} className="mb-2 text-xs font-medium text-muted-foreground">属性</h3>
+          <dl className="grid grid-cols-[auto_minmax(0,1fr)] gap-x-3 gap-y-1.5 text-xs leading-5">
+            {properties.map(row => (
+              <Fragment key={row.key}>
+                <dt className="text-muted-foreground">{row.label}</dt>
+                <dd className="min-w-0 break-words text-foreground" data-multica-task-property={row.key}>{row.value}</dd>
+              </Fragment>
+            ))}
+          </dl>
+        </div>
       </aside>
-      <div className="order-2 min-w-0 space-y-6 md:order-1">
+      <div data-multica-task-body role="region" aria-label="任务正文" tabIndex={0}
+        className="order-2 min-w-0 space-y-6 outline-none focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring md:order-1 md:min-h-0 md:overflow-y-auto md:overscroll-contain md:pb-5 md:pr-3">
         <section aria-labelledby={descriptionId}>
           <h3 id={descriptionId} className="mb-2 text-xs font-medium text-muted-foreground">描述</h3>
           {detail.description?.trim()
@@ -284,7 +413,7 @@ function TaskDetailBody({ detail, profile, now, ownerId, onOpenTask }: {
             </ul>
           )}
         </section>
-        <TaskComments ownerId={ownerId} profile={profile} issueId={detail.id} />
+        <TaskComments ownerId={ownerId} profile={profile} issueId={detail.id} actions={commentActions} />
       </div>
     </article>
   )
@@ -300,10 +429,12 @@ interface MulticaTaskDetailProps {
   /** 配置已变化：重新确认生效配置后按新版本取数 */
   onReload: () => void
   reloading: boolean
+  writing: boolean
+  commentActions?: CommentActions
 }
 
 /** 任务详情：占满弹窗内容区的完整阅读面；看板仍挂载在下方（不可见），返回时不丢已加载分页与滚动位置 */
-export default function MulticaTaskDetail({ ownerId, profile, issueId, onBack, onOpenTask, onReload, reloading }: MulticaTaskDetailProps) {
+export default function MulticaTaskDetail({ ownerId, profile, issueId, onBack, onOpenTask, onReload, reloading, writing, commentActions }: MulticaTaskDetailProps) {
   const now = useMemo(() => new Date(), [])
   const scrollRef = useRef<HTMLDivElement>(null)
   // 详情打开（含子任务/父任务切换）时把焦点移到阅读区：打开它的卡片此刻已不可见，
@@ -325,7 +456,7 @@ export default function MulticaTaskDetail({ ownerId, profile, issueId, onBack, o
   return (
     <div className="flex min-h-0 flex-1 flex-col" data-testid="multica-task-detail">
       <div className="flex shrink-0 items-center gap-2 border-b border-border px-2 py-1.5 sm:px-3">
-        <Button type="button" size="sm" variant="ghost" className={`h-10 ${TASK_TOUCH_BUTTON}`} onClick={onBack} data-multica-tasks-back>
+        <Button type="button" size="sm" variant="ghost" className={`h-10 ${TASK_TOUCH_BUTTON}`} onClick={onBack} disabled={writing} data-multica-tasks-back>
           <ArrowLeft size={16} aria-hidden="true" /> 返回看板
         </Button>
         {openTarget && (
@@ -347,19 +478,21 @@ export default function MulticaTaskDetail({ ownerId, profile, issueId, onBack, o
         ref={scrollRef}
         role="region"
         aria-label="任务详情"
-        className="min-h-0 flex-1 overflow-y-auto p-4 outline-none focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring sm:p-5"
+        className="min-h-0 flex-1 overflow-y-auto p-4 outline-none focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring sm:p-5 md:flex md:flex-col md:overflow-hidden md:p-0"
       >
         {detail.isLoading ? (
           <p role="status" className="py-10 text-center text-sm text-muted-foreground">加载任务详情…</p>
         ) : detail.data ? (
           <>
             {detail.isRefetchError && problem && (
-              <div className="mx-auto mb-4 max-w-xl"><MulticaTaskProblemAlert problem={problem} /></div>
+              <div className="mx-auto max-w-xl shrink-0 md:mt-4"><MulticaTaskProblemAlert problem={problem} /></div>
             )}
-            <TaskDetailBody detail={detail.data} profile={profile} now={now} ownerId={ownerId} onOpenTask={onOpenTask} />
+            <TaskDetailBody detail={detail.data} profile={profile} now={now} ownerId={ownerId}
+              commentActions={commentActions && { ...commentActions, disabled: commentActions.disabled || detail.isError }}
+              onOpenTask={onOpenTask} />
           </>
         ) : problem ? (
-          <div className="mx-auto max-w-xl py-6">
+          <div className="mx-auto w-full max-w-xl px-4 py-6">
             <MulticaTaskProblemAlert
               problem={problem}
               action={problem.kind === 'not-found'

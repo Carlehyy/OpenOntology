@@ -1766,7 +1766,7 @@ export default function SuperAssistantPage() {
         setDecisionsOpen(false)
         setSearchParams(previous => { const next = new URLSearchParams(previous); next.delete('decision'); next.delete('decisions'); return next }, { replace: true })
       }} />}
-      {/* 任务中心：地址栏 ?multicaTasks=1 驱动的只读弹层；按账号重建（切账号不留旧数据）。
+      {/* 任务中心：地址栏 ?multicaTasks=1 驱动；按账号重建（切账号不留旧数据）。
           「去配置」同页交接给能力拓展：任务中心先卸载再挂能力拓展，二者不叠层 */}
       {canUseAutoLoop && tasksView && (
         <MulticaTasksDialog
@@ -1774,6 +1774,7 @@ export default function SuperAssistantPage() {
           location={tasksView}
           ownerId={user?.id ?? ''}
           viewerIsAdmin={user?.role === 'admin'}
+          viewerCanWrite={user?.role === 'admin' || user?.role === 'editor'}
           onLocationChange={openTasksView}
           onClose={closeTasksView}
           onCloseAutoFocus={event => {

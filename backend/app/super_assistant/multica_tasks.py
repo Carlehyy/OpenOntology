@@ -1,4 +1,5 @@
-"""multica 任务中心只读路径：任务列表、任务详情与原生评论。
+"""multica 任务中心：任务列表、任务详情、原生评论，以及仅有的两种写入
+（跨列改状态、新增评论）。
 
 设计约定（与 multica_service 的来源语义对齐）：
 - ``profile_id`` / ``revision`` 只做等值校验：生效来源仍由
@@ -10,18 +11,31 @@
   MULTICA_TASKS_FORBIDDEN）。
 - 上游内容按字段白名单投影为规范 schema，自由文本中的 PAT 一律替换，
   不透出原始 JSON。
-- 名称富化是可选装饰：只在详情/评论路径按需逐类读取一次上游，逐行校验
-  工作区，共享一个很短的时间预算；超时或失败仅名称为空——id 仍在，
-  前端不得据此显示"未指派"。
+- 名称富化是可选装饰：按出现的类型逐类读取一次上游，逐行校验工作区，
+  共享一个很短的时间预算。详情/评论路径逐类至多一次，超时或失败仅名称
+  为空——id 仍在，前端不得据此显示"未指派"；限流在详情路径照常上报。
+  列表路径只解析指派对象（不查项目、不猜所属团队），任何失败（含限流）
+  都不阻断列表。
 - 只读路径在 ``daily_limit_stop_disabled`` 内调用上游：观察到日限额只
   上报 429，不 halting AutoLoop。
+- 写入只有两条窄路径。``update_task_status`` 只向 ``PUT /api/issues/{id}``
+  提交 ``status`` 与 ``expected_revision``；``create_task_comment`` 只提交
+  ``content``。发出之前依次把关：平台角色为管理员或编辑者、生效来源是本人
+  的个人配置（平台默认共享来源对所有人只读，含管理员，且不解密）、任务
+  归属、任务当前列与版本、目标列不同、来源未变；任何一步不过都拒绝在
+  发出之前。
+- 请求一旦可能发出，来源优先：复核发现来源已变更一律回答
+  MULTICA_TASK_SOURCE_CHANGED_AFTER_WRITE，不带回结果、不暗示未写入。
+  上游明确的 4xx 拒绝按语义归类；传输失败、5xx、408 与无法验证的 2xx
+  一律 MULTICA_TASK_WRITE_OUTCOME_UNKNOWN。全程不自动重试。
 """
 from __future__ import annotations
 
 import time
 from collections.abc import Callable, Iterable
+from contextlib import contextmanager
 from dataclasses import dataclass, field
-from typing import Any
+from typing import Any, get_args
 from uuid import UUID
 
 from sqlalchemy import select
@@ -34,6 +48,7 @@ from app.super_assistant.schemas import (
     MulticaTaskCommentOut,
     MulticaTaskCommentsOut,
     MulticaTaskDetailOut,
+    MulticaTaskLane,
     MulticaTaskPageOut,
 )
 
@@ -47,6 +62,13 @@ ENRICHMENT_BUDGET_SECONDS = 6.0
 # Project reads are per distinct project id (the task first, then its
 # children), never per child, and stop at this many.
 MAX_PROJECT_LOOKUPS = 3
+# The six native columns a task can be moved between, the same set the list
+# filters by. A task outside them (cancelled, a custom status) is not moved
+# by this contract, whichever end of the move it is on.
+LANES = frozenset(get_args(MulticaTaskLane))
+# Platform roles allowed to write through the task center, on top of the menu
+# guard and Multica's own authorization.
+WRITE_ROLES = frozenset({"admin", "editor"})
 _REDACTED = "[redacted]"
 
 
@@ -86,6 +108,43 @@ def _upstream_failed(message: str = "multica 上游请求失败，请稍后重�
     return MulticaTaskError(502, "MULTICA_TASK_UPSTREAM_ERROR", message)
 
 
+# Write-path errors. Every message is written here: an upstream sentence is
+# never relayed, and nothing suggests an automatic retry.
+
+WRITE_FORBIDDEN_ROLE = "仅平台管理员或编辑者可以操作 multica 任务"
+WRITE_FORBIDDEN_SHARED = "平台默认 multica 是只读的共享配置，请先启用本人的 multica 配置后再操作"
+WRITE_FORBIDDEN_UPSTREAM = "multica 拒绝了本次操作：当前凭据无权执行，未写入任何内容"
+WRITE_REJECTED_UPSTREAM = "multica 拒绝了本次操作，未写入任何内容"
+WRITE_REJECTED_SAME_STATE = "任务已在目标列，未发送任何更改"
+WRITE_REJECTED_UNSUPPORTED = "任务当前状态不在支持的六列内，请在 multica 中操作"
+
+
+def _write_forbidden(message: str) -> MulticaTaskError:
+    return MulticaTaskError(403, "MULTICA_TASK_WRITE_FORBIDDEN", message)
+
+
+def _issue_conflict() -> MulticaTaskError:
+    return MulticaTaskError(409, "MULTICA_TASK_ISSUE_CONFLICT", "任务已被他人更新，请刷新后重试")
+
+
+def _write_rejected(message: str) -> MulticaTaskError:
+    return MulticaTaskError(409, "MULTICA_TASK_WRITE_REJECTED", message)
+
+
+def _outcome_unknown() -> MulticaTaskError:
+    return MulticaTaskError(
+        502, "MULTICA_TASK_WRITE_OUTCOME_UNKNOWN",
+        "未能确认 multica 是否已执行本次操作，请先在 multica 核对实际结果，再决定是否重发",
+    )
+
+
+def _source_changed_after_write() -> MulticaTaskError:
+    return MulticaTaskError(
+        409, "MULTICA_TASK_SOURCE_CHANGED_AFTER_WRITE",
+        "本次操作已发往变更前的 multica 来源，但生效配置已变更；请到原空间核对实际结果，系统不会重发",
+    )
+
+
 def _uuid(value: Any) -> str | None:
     """Canonical lowercase UUID text, or None for anything else."""
     if value is None or isinstance(value, bool):
@@ -105,6 +164,17 @@ def _text(value: Any, token: str) -> str | None:
     if value is None or isinstance(value, (bool, dict, list)):
         return None
     return _redact(str(value).strip(), token) or None
+
+
+def _revision(value: Any) -> int | None:
+    """The task's own upstream revision: a real integer >= 1, or None.
+
+    The pinned native revision starts at 1, so 0, negatives, strings, floats
+    and booleans all mean "unknown" and never become a move precondition.
+    """
+    if isinstance(value, int) and not isinstance(value, bool) and value >= 1:
+        return value
+    return None
 
 
 # ---------------------------------------------------------------------------
@@ -133,7 +203,7 @@ def _web_origin(db: Session, owner_id: str, config: Any) -> str | None:
 
 
 def _load_source(
-    db: Session, owner_id: str, profile_id: str, revision: int, *, is_admin: bool,
+    db: Session, owner_id: str, profile_id: str, revision: int, *, is_admin: bool, writing: bool = False,
 ) -> tuple[_Source | None, MulticaTaskError | None]:
     multica_service.sync_deployment_default(db, owner_id)
     config = multica_service.active_config(db, owner_id)
@@ -144,9 +214,14 @@ def _load_source(
     ))
     if config.profile_id != profile_id or revision_no != revision:
         return None, _source_changed()
-    if config.source_kind == multica_service.PROFILE_KIND_PLATFORM_DEFAULT and not is_admin:
-        # The shared deployment credential is admin-only; never decrypted for others.
-        return None, _forbidden()
+    if config.source_kind == multica_service.PROFILE_KIND_PLATFORM_DEFAULT:
+        if writing:
+            # The shared deployment credential is read-only for everyone, admins
+            # included: refused here, before the token is ever decrypted.
+            return None, _write_forbidden(WRITE_FORBIDDEN_SHARED)
+        if not is_admin:
+            # The shared deployment credential is admin-only; never decrypted for others.
+            return None, _forbidden()
     return _Source(
         profile_id=config.profile_id,
         revision_id=str(config.profile_revision_id),
@@ -158,11 +233,13 @@ def _load_source(
 
 
 def _resolve_source(
-    db: Session, owner_id: str, profile_id: str, revision: int, *, is_admin: bool,
+    db: Session, owner_id: str, profile_id: str, revision: int, *, is_admin: bool, writing: bool = False,
 ) -> _Source:
     """Pin the effective source, then end the transaction before any I/O."""
     try:
-        source, error = _load_source(db, owner_id, profile_id, revision, is_admin=is_admin)
+        source, error = _load_source(
+            db, owner_id, profile_id, revision, is_admin=is_admin, writing=writing,
+        )
     except multica_service.MulticaServiceError as exc:
         source, error = None, _unconfigured(str(exc))
     if error is not None:
@@ -172,11 +249,13 @@ def _resolve_source(
     return source
 
 
-def _recheck_source(db: Session, owner_id: str, source: _Source) -> None:
+def _recheck_source(db: Session, owner_id: str, source: _Source, *, after_write: bool = False) -> None:
     """After the HTTP window, prove the same immutable revision is still effective.
 
     ``active_config`` already excludes a switched, disabled, retired or revoked
     binding, so any difference (including "nothing effective") is a change.
+    Before a write is dispatched that is the ordinary refusal; once it may have
+    left, the same fact is reported as ``..._AFTER_WRITE`` instead.
     """
     config = multica_service.active_config(db, owner_id)
     unchanged = config is not None and (
@@ -184,7 +263,7 @@ def _recheck_source(db: Session, owner_id: str, source: _Source) -> None:
     )
     db.commit()
     if not unchanged:
-        raise _source_changed()
+        raise _source_changed_after_write() if after_write else _source_changed()
 
 
 # ---------------------------------------------------------------------------
@@ -238,7 +317,55 @@ def _fetch_issue(source: _Source, issue_id: UUID) -> dict[str, Any]:
 
 
 # ---------------------------------------------------------------------------
-# Optional name enrichment (detail and comments only)
+# Upstream writes: sent once, and the source outranks the outcome
+# ---------------------------------------------------------------------------
+
+
+@contextmanager
+def _dispatch_window(db: Session, owner_id: str, source: _Source):
+    """The window in which exactly one upstream write is sent.
+
+    Entering proves the source is still effective while nothing has left: a
+    change here is the ordinary pre-dispatch refusal. Leaving always rechecks
+    first, after success or failure alike, so a change after dispatch outranks
+    whatever the write did. No transaction stays open across the window.
+    """
+    _recheck_source(db, owner_id, source)
+    try:
+        yield
+    finally:
+        _recheck_source(db, owner_id, source, after_write=True)
+
+
+def _write_error(exc: Exception) -> MulticaTaskError:
+    """Classify a failed write strictly by what it proves about the remote state.
+
+    Only an explicit 4xx proves nothing was written. Everything else — a
+    transport failure, 5xx, 408, a body that is not JSON — leaves the outcome
+    unknown and is reported as such. Nothing here is ever retried.
+    """
+    if isinstance(exc, provider.DailyLimitExceeded):
+        return _rate_limited()
+    if not isinstance(exc, multica_client.MulticaRequestError) or exc.outcome != "failed":
+        return _outcome_unknown()
+    status = exc.status_code
+    if status is None or status >= 500 or status == 408:
+        return _outcome_unknown()
+    if status == 429:
+        return _rate_limited()
+    if status == 403:
+        return _write_forbidden(WRITE_FORBIDDEN_UPSTREAM)
+    if status == 404:
+        return _not_found()
+    if status == 409 and exc.code == "revision_conflict":
+        return _issue_conflict()
+    # An invalid status, triage, workflow rules, another 409, a rejected
+    # credential: refused with nothing written, and the gateway supplies the words.
+    return _write_rejected(WRITE_REJECTED_UPSTREAM)
+
+
+# ---------------------------------------------------------------------------
+# Optional name enrichment (list: assignees only; detail and comments: all)
 # ---------------------------------------------------------------------------
 
 
@@ -266,11 +393,12 @@ class _Budget:
         return min(ENRICHMENT_TIMEOUT_SECONDS, left) if left > 0 else None
 
 
-def _lookup(budget: _Budget, fetch: Callable[[float], Any]) -> Any:
+def _lookup(budget: _Budget, fetch: Callable[[float], Any], *, report_rate_limit: bool = True) -> Any:
     """Best-effort decoration read: a failure never hides verified core data.
 
-    Out of budget or failed (except a rate limit, which stays visible), the
-    caller keeps the id and leaves the name unresolved.
+    Out of budget or failed, the caller keeps the id and leaves the name
+    unresolved. A rate limit normally stays visible; a list page, which must
+    not be blocked by its own decoration, passes ``report_rate_limit=False``.
     """
     timeout = budget.timeout()
     if timeout is None:
@@ -278,7 +406,7 @@ def _lookup(budget: _Budget, fetch: Callable[[float], Any]) -> Any:
     try:
         return _read(lambda: fetch(timeout))
     except MulticaTaskError as exc:
-        if exc.status_code == 429:
+        if report_rate_limit and exc.status_code == 429:
             raise
         return None
 
@@ -296,16 +424,23 @@ def _id_names(source: _Source, rows: Any, key: str) -> dict[str, str]:
 
 def _load_names(
     source: _Source, budget: _Budget, issues: Iterable[dict[str, Any]],
-    comments: Iterable[dict[str, Any]] = (),
+    comments: Iterable[dict[str, Any]] = (), *, projects: bool = True, report_rate_limit: bool = True,
 ) -> _Names:
-    """Resolve display names: at most one read per kind that occurs, none per child."""
+    """Resolve display names: at most one read per kind that occurs, none per child.
+
+    ``projects=False`` leaves every project unnamed (a list page never reads a
+    project: a project is not guessed into a team); ``report_rate_limit=False``
+    keeps every lookup failure, a rate limit included, down to a missing name.
+    """
     issues, comments = list(issues), list(comments)
     kinds = {_text(item.get("assignee_type"), source.token) for item in issues}
     kinds |= {_text(item.get("author_type"), source.token) for item in comments}
     kinds.discard(None)
 
     def directory(kind: str, fetch: Callable[[float], Any], key: str) -> dict[str, str]:
-        rows = _lookup(budget, fetch) if kind in kinds else None
+        rows = (
+            _lookup(budget, fetch, report_rate_limit=report_rate_limit) if kind in kinds else None
+        )
         return _id_names(source, rows, key)
 
     # Actor directories first: the task's own assignee name matters more
@@ -319,6 +454,8 @@ def _load_names(
             source.base_url, source.token, source.workspace_id, timeout=timeout), "id"),
         projects={},
     )
+    if not projects:
+        return names
     # The task's own project first, then each distinct child project: never per child.
     project_ids = list(dict.fromkeys(
         identity for item in issues if (identity := _uuid(item.get("project_id")))
@@ -387,6 +524,23 @@ def _card(source: _Source, item: dict[str, Any], names: _Names) -> MulticaTaskCa
         status_name=_text(item.get("status_name"), token),
         due_date=_text(item.get("due_date"), token),
         updated_at=_text(item.get("updated_at"), token),
+        issue_revision=_revision(item.get("revision")),
+    )
+
+
+def _comment_out(row: dict[str, Any], names: _Names, token: str) -> MulticaTaskCommentOut | None:
+    """Allowlisted fields only; the caller has already tied the row to one Issue."""
+    identity = _uuid(row.get("id"))
+    if identity is None:
+        return None
+    return MulticaTaskCommentOut(
+        id=identity,
+        author_name=_actor_name(
+            row, type_key="author_type", id_key="author_id", names=names, token=token),
+        author_type=_text(row.get("author_type"), token),
+        content=_text(row.get("content"), token) or "",
+        created_at=_text(row.get("created_at"), token),
+        parent_id=_uuid(row.get("parent_id")),
     )
 
 
@@ -407,15 +561,19 @@ def list_tasks(
         source.base_url, source.token, source.workspace_id,
         status=status, offset=offset, limit=limit,
     ))
-    _recheck_source(db, owner_id, source)
     verified = [row for row in rows if _belongs(source, row)]
     if status is not None and any(row.get("status") != status for row in verified):
         # A lane holds only its own status. A drifted row is never rendered in
         # the wrong column: the page fails rather than showing a wrong lane.
         raise _upstream_failed()
-    # The list never fans out for names: upstream already sends what a card shows.
+    # Who a card is assigned to: one directory read per kind that occurs among
+    # the verified rows of this page, never per card. It is decoration only — a
+    # failed, slow or rate-limited read leaves the page intact with the names
+    # missing — and a project is never read or guessed into a team here.
+    names = _load_names(source, _Budget(), verified, projects=False, report_rate_limit=False)
+    _recheck_source(db, owner_id, source)
     items = [
-        card for row in verified if (card := _card(source, row, _NO_NAMES)) is not None
+        card for row in verified if (card := _card(source, row, names)) is not None
     ]
     # Advance by the upstream window, not by the rows kept here, so a row that
     # was filtered out can never pin the client on one page.
@@ -510,21 +668,127 @@ def list_task_comments(
     rows = [row for row in page.items if _uuid(row.get("issue_id")) == identity]
     names = _load_names(source, _Budget(), (), comments=rows)
     _recheck_source(db, owner_id, source)
-    token = source.token
     items = [
-        MulticaTaskCommentOut(
-            id=comment_id,
-            author_name=_actor_name(
-                row, type_key="author_type", id_key="author_id", names=names, token=token),
-            author_type=_text(row.get("author_type"), token),
-            content=_text(row.get("content"), token) or "",
-            created_at=_text(row.get("created_at"), token),
-            parent_id=_uuid(row.get("parent_id")),
-        )
-        for row in rows
-        if (comment_id := _uuid(row.get("id"))) is not None
+        comment for row in rows
+        if (comment := _comment_out(row, names, source.token)) is not None
     ]
     return MulticaTaskCommentsOut(
         items=items, next_before=page.next_before, next_before_id=page.next_before_id,
         truncated=page.truncated,
     )
+
+
+# ---------------------------------------------------------------------------
+# Writes: a cross-column move and a new comment, nothing else
+# ---------------------------------------------------------------------------
+
+
+def _write_source(
+    db: Session, owner_id: str, profile_id: str, revision: int, *, role: str,
+) -> _Source:
+    """Gate a write on the platform role and on a personal source, before any I/O."""
+    if role not in WRITE_ROLES:
+        raise _write_forbidden(WRITE_FORBIDDEN_ROLE)
+    return _resolve_source(db, owner_id, profile_id, revision, is_admin=role == "admin", writing=True)
+
+
+def update_task_status(
+    db: Session,
+    owner_id: str,
+    issue_id: UUID,
+    *,
+    profile_id: str,
+    revision: int,
+    status: str,
+    expected_revision: int,
+    role: str,
+) -> MulticaTaskCardOut:
+    """Move one task to another column unless anything changed since it was loaded.
+
+    Nothing is sent until every gate passes: role and personal source, the
+    binding, ownership of the Issue, a provable revision, the task sitting in
+    one of the six columns, that revision equal to ``expected_revision``, a
+    different target column, and the source still effective. Then exactly one
+    narrow write goes out, the source is rechecked, and the returned body is
+    proven to be the requested task in the requested column one revision later
+    before any of it is returned.
+    """
+    source = _write_source(db, owner_id, profile_id, revision, role=role)
+    identity = str(issue_id)
+    issue = _fetch_issue(source, issue_id)
+    current_revision = _revision(issue.get("revision"))
+    if current_revision is None:
+        # The pinned IssueResponse always carries the task's revision, which
+        # starts at 1. Without a usable one the precondition can be neither
+        # proven here nor verified in the answer: fail closed, nothing is sent.
+        raise _upstream_failed()
+    current = _text(issue.get("status"), source.token)
+    if current not in LANES:
+        # cancelled or a custom status: not a move this contract covers.
+        raise _write_rejected(WRITE_REJECTED_UNSUPPORTED)
+    if current_revision != expected_revision:
+        # Known to be stale: refuse here rather than send a write doomed to 409.
+        raise _issue_conflict()
+    if current == status:
+        # Upstream would commit nothing and not advance the revision, which is
+        # indistinguishable from a write that did not land. Never send it.
+        raise _write_rejected(WRITE_REJECTED_SAME_STATE)
+    try:
+        with _dispatch_window(db, owner_id, source), provider.daily_limit_stop_disabled():
+            body = multica_client.update_issue_status(
+                source.base_url, source.token, source.workspace_id, identity,
+                status=status, expected_revision=expected_revision,
+            )
+    except (provider.DailyLimitExceeded, multica_client.MulticaClientError) as exc:
+        raise _write_error(exc) from exc
+    card = (
+        _card(source, body, _NO_NAMES)
+        if isinstance(body, dict) and _belongs(source, body, expected_id=identity) else None
+    )
+    if (card is None or card.status != status
+            or card.issue_revision is None or card.issue_revision <= expected_revision):
+        # A 2xx that is not exactly the requested task, in the requested column,
+        # one revision later, proves nothing about what was written.
+        raise _outcome_unknown()
+    return card
+
+
+def create_task_comment(
+    db: Session,
+    owner_id: str,
+    issue_id: UUID,
+    *,
+    profile_id: str,
+    revision: int,
+    content: str,
+    role: str,
+) -> MulticaTaskCommentOut:
+    """Post one comment as the credential's own Multica identity.
+
+    Nothing is sent until role, personal source, binding and ownership of the
+    Issue are proven and the source is rechecked. Then exactly one POST with
+    the content alone goes out, the source is rechecked, and the body must be
+    a stable comment id on this very Issue carrying exactly the posted text
+    (the pinned handler stores a member's content verbatim). The author's
+    display name is left to the comment read that follows; the platform display
+    name is never used.
+    """
+    source = _write_source(db, owner_id, profile_id, revision, role=role)
+    identity = str(issue_id)
+    _fetch_issue(source, issue_id)
+    try:
+        with _dispatch_window(db, owner_id, source), provider.daily_limit_stop_disabled():
+            created = multica_client.create_comment(
+                source.base_url, source.token, source.workspace_id, identity, content=content,
+            )
+    except (provider.DailyLimitExceeded, multica_client.MulticaClientError) as exc:
+        raise _write_error(exc) from exc
+    row = created.comment if isinstance(created, multica_client.MulticaCommentResult) else None
+    if (not isinstance(row, dict) or _uuid(row.get("id")) is None
+            or row.get("issue_id") != identity or row.get("content") != content):
+        # A 2xx without a stable id on this Issue and the very text that was
+        # posted is a comment the caller could not use: prove it or report unknown.
+        raise _outcome_unknown()
+    comment = _comment_out(row, _NO_NAMES, source.token)
+    assert comment is not None  # the stable id was proven above
+    return comment

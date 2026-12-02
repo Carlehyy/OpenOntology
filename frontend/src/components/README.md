@@ -11,7 +11,8 @@
 |---|---|---|
 | **任何交互/复合控件的第一步** | 查选型策展表 | [`component-catalog.ts`](./component-catalog.ts) |
 | 单选下拉、弹窗、按钮、卡片、输入等基础与交互件 | ReUI / shadcn 语义组件 | [`ui/`](./ui/) |
-| 可搜索单选、多选、日期、看板、甘特等复合控件 | ReUI（reui.io）按需引入 | 引入后入 `ui/` 或独立目录 |
+| 可搜索单选、多选、日期、甘特等复合控件 | ReUI（reui.io）按需引入 | 引入后入 `ui/` 或独立目录 |
+| 交互式看板（需要跨列移动或写入） | ReUI Kanban 裁剪版（已入库） | [ui/kanban.tsx](./ui/kanban.tsx) |
 | 表格、树、穿梭、级联等重数据交互 | antd 6（ConfigProvider 已对齐平台色） | 全局 |
 | 瞬时消息提示（toast） | sonner（`import { toast } from 'sonner'`；全局 Toaster 见 [ui/sonner.tsx](./ui/sonner.tsx)） | [ui/](./ui/) |
 | 动效例外层（morph 弹窗、弹簧手势、AnimatedNumber） | vendored beUI 存量 | [`motion-ui/`](./motion-ui/)、[`availability-scheduler/`](./availability-scheduler/) |
@@ -46,8 +47,12 @@
 ## 引入下一个 ReUI 组件的流程
 
 1. 先查 component-catalog.ts 确认选型（重数据交互仍走 antd，不要用复合控件硬凑）；
-2. 从 reui.io 拷贝**完整依赖闭包**（Radix 原语、cmdk、dnd-kit 等按组件文档），
-   文件头固定出处与拷贝日期；新增 npm 依赖须在 PR 说明理由；
+2. 只拷贝场景用得到的部分：上游一个文件常含多种模式（排序、多态渲染等），用不到
+   的能力连同其专属 npm 依赖一并去掉，避免为一个场景背上整套依赖；保留下来的
+   代码必须带齐**完整依赖闭包**（Radix 原语、cmdk、dnd-kit 等按组件文档），
+   新增依赖写精确版本并在 PR 说明理由。文件头固定出处（URL 与对应上游提交）、
+   拷贝日期、许可证（裁剪版内嵌 MIT 全文）与去掉了什么，先例见
+   [`ui/kanban.tsx`](./ui/kanban.tsx)；
 3. 平台适配四件事：语义令牌映射（示例色 hex → token）、Tailwind 3.4 兼容
    （TW4 语法与透明度修饰符改写；动画类由已装 `tailwindcss-animate` 提供，
    圆角沿用默认 scale——md=0.375rem、lg=0.5rem 恰与 `--radius` 0.5rem 的
@@ -70,6 +75,13 @@ dialog@1.1.x 与 context-menu/tooltip 等新原语各带一份 dismissable-layer
   `z-[var(--z-modal)]`，portal 后挂载故必在弹窗内容之上；tooltip 400 与
   toast 1100 恒在上）。antd Modal/Drawer 在 z-1000 层，在其内右键会被压住
   （同构坑，出现实际需求时再议专属层令牌）。
+- **模态 Dialog 内的 Kanban 拖拽**（`ui/kanban`）：dnd-kit 给拖动预览写了行内
+  z-index，工具类压不过，故预览层级经 style 固定为 `--z-modal + 20`，并关闭
+  指针事件——否则预览会截走弹窗内的指针事件，Radix 会把落在它上面的
+  pointerdown 当作「弹窗外」而关闭弹窗（预览的落点动画因此也默认关闭）。拖动
+  期间 Esc 只取消拖动、不关闭弹层：dnd-kit 与 Radix 都在 document 捕获阶段
+  监听 keydown，Kanban 在 window 捕获阶段抢先 `preventDefault`，Radix 按
+  `defaultPrevented` 判定已处理。
 
 ## 存量页面如何渐进收敛
 

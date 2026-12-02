@@ -1,9 +1,11 @@
-"""multica 任务中心只读端点：权限、来源切换、形状、错误、分页、脱敏、
-无写入与配额。
+"""multica 任务中心端点：权限、来源切换、形状、错误、分页、脱敏、配额，
+以及任务中心仅有的两种写入（跨列改状态、新增评论）。
 
 只替换网络层（``multica_client._request``）：来源解析、等值校验、事务边界、
 HTTP 后重检与字段投影全部走真实服务代码。假上游按上游 cb190810 的响应
-形状作答，并记录每个请求（路径、查询、鉴权头、超时）。
+形状作答，并记录每个请求（路径、查询、鉴权头、超时、写请求体）；两条写入
+路由按钉扎源码的语义在内存里落地（版本只在真实变化时 +1、版本冲突 409
+带 ``code=revision_conflict``、评论 201）。
 """
 from __future__ import annotations
 
@@ -20,6 +22,7 @@ import pytest
 from fastapi import FastAPI
 from fastapi.params import Depends
 from fastapi.testclient import TestClient
+from pydantic import ValidationError
 from sqlalchemy import create_engine, select
 from sqlalchemy.orm import sessionmaker
 
@@ -33,7 +36,11 @@ from app.super_assistant.models import (
     SuperAssistantMulticaProfile,
     SuperAssistantMulticaProfileRevision,
 )
-from app.super_assistant.schemas import MulticaProfileUpdate
+from app.super_assistant.schemas import (
+    MulticaProfileUpdate,
+    MulticaTaskCommentCreate,
+    MulticaTaskStatusUpdate,
+)
 
 PREFIX = "/api/v2/super-assistant/multica"
 TASKS = f"{PREFIX}/tasks"
@@ -60,7 +67,11 @@ TABLES = (
 CARD_KEYS = {
     "id", "identifier", "title", "status", "priority", "assignee_id", "assignee_type",
     "assignee_name", "project_id", "project_name", "status_name", "due_date", "updated_at",
+    "issue_revision",
 }
+# The six native columns a card can be moved between; upstream also knows
+# ``cancelled`` and workspace custom keys, which are never a move target here.
+LANES = ["backlog", "todo", "in_progress", "in_review", "blocked", "done"]
 
 
 def _id(index: int) -> str:
@@ -70,6 +81,10 @@ def _id(index: int) -> str:
 ISSUE, CHILD, OTHER = _id(1), _id(2), _id(3)
 AGENT, MEMBER, SQUAD, PROJECT = _id(11), _id(12), _id(13), _id(14)
 COMMENT, REPLY = _id(21), _id(22)
+# The comment the fake upstream creates for a successful POST.
+NEW_COMMENT = _id(29)
+STATUS_PATH = f"{TASKS}/{ISSUE}/status"
+COMMENT_PATH = f"{TASKS}/{ISSUE}/comments"
 # A UUID that actually contains letters, so case checks are meaningful.
 LETTERED = "abcdefab-1234-4abc-8def-0123456789ab"
 CURSOR = "2026-11-01T00:00:00.123456789Z"
@@ -108,16 +123,24 @@ class _Upstream:
         self.projects: dict[str, object] = {}
         # path prefix -> fixed response or exception, checked before routing
         self.overrides: dict[str, _Response | Exception] = {}
+        # (method, path) -> fixed response or exception for a write route; the
+        # pinned in-memory handler below answers only when nothing is pinned
+        self.writes: dict[tuple[str, str], _Response | Exception] = {}
+        # Comments created through POST, newest first in front of ``comments``.
+        self.posted: list[dict] = []
 
     def __call__(self, method, url, **kwargs):
         parts = urlsplit(url)
         headers = kwargs.get("headers") or {}
-        self.calls.append({
+        call = {
             "method": method, "path": parts.path,
             "query": {key: str(value) for key, value in (kwargs.get("params") or {}).items()},
             "auth": headers.get("Authorization"), "workspace": headers.get("X-Workspace-ID"),
             "timeout": kwargs.get("timeout"),
-        })
+        }
+        if kwargs.get("json") is not None:
+            call["json"] = kwargs["json"]
+        self.calls.append(call)
         if self.probe is not None:
             self.in_transaction.append(self.probe())
         if self.on_request is not None:
@@ -127,10 +150,49 @@ class _Upstream:
                 if isinstance(outcome, BaseException):
                     raise outcome
                 return outcome
-        return self._route(method, parts.path, headers)
+        fixed = self.writes.get((method, parts.path))
+        if fixed is not None:
+            if isinstance(fixed, BaseException):
+                raise fixed
+            return fixed
+        return self._route(method, parts.path, headers, kwargs.get("json") or {})
 
-    def _route(self, method, path, headers):
+    def _put_status(self, identity, payload):
+        """Pinned UpdateIssue: the precondition is checked before anything is written."""
+        detail = self.details.get(identity)
+        if not isinstance(detail, dict):
+            return _Response(404, {"error": "issue not found"})
+        if payload.get("expected_revision") != detail.get("revision"):
+            return _Response(409, {
+                "error": "resource changed since it was loaded", "code": "revision_conflict",
+                "resource_type": "issue", "resource_id": identity,
+                "expected_revision": payload.get("expected_revision"),
+                "actual_revision": detail.get("revision"),
+            })
+        if detail.get("status") != payload.get("status"):
+            detail["status"] = payload["status"]
+            # The pinned UPDATE advances the revision only on a real change.
+            detail["revision"] = detail.get("revision", 0) + 1
+        return _Response(200, detail)
+
+    def _post_comment(self, identity, payload):
+        """Pinned CreateComment: NUL bytes are dropped, empty content is a 400."""
+        if not isinstance(self.details.get(identity), dict):
+            return _Response(404, {"error": "issue not found"})
+        content = str(payload.get("content") or "").replace("\x00", "")
+        if not content:
+            return _Response(400, {"error": "content is required"})
+        row = _comment(NEW_COMMENT, author_type="member", author_id=MEMBER, content=content)
+        self.posted.insert(0, row)
+        return _Response(201, row)
+
+    def _route(self, method, path, headers, payload):
         workspace = headers.get("X-Workspace-ID", "")
+        issue = re.fullmatch(r"/api/issues/([^/]+)(/children|/comments)?", path)
+        if issue and issue.group(2) is None and method == "PUT":
+            return self._put_status(unquote(issue.group(1)), payload)
+        if issue and issue.group(2) == "/comments" and method == "POST":
+            return self._post_comment(unquote(issue.group(1)), payload)
         if method != "GET":
             return _Response(405, {"error": "method not allowed"})
         if path == "/api/me":
@@ -142,14 +204,14 @@ class _Upstream:
         if path == "/api/issues":
             return _Response(200, {"issues": self.rows,
                                    "total": len(self.rows) if self.total is None else self.total})
-        issue = re.fullmatch(r"/api/issues/([^/]+)(/children|/comments)?", path)
         if issue:
             identity = unquote(issue.group(1))
             if issue.group(2) == "/children":
                 return _Response(200, {"issues": self.children.get(identity, [])})
             if issue.group(2) == "/comments":
-                return self.comments if isinstance(self.comments, _Response) else _Response(
-                    200, self.comments, headers=self.comment_headers)
+                if isinstance(self.comments, _Response):
+                    return self.comments
+                return _Response(200, [*self.posted, *self.comments], headers=self.comment_headers)
             detail = self.details.get(identity)
             if detail is None:
                 return _Response(404, {"error": "issue not found"})
@@ -278,6 +340,39 @@ def _comments(client, binding, issue_id=ISSUE, **extra):
     return client.get(f"{TASKS}/{issue_id}/comments", params={**binding, **extra})
 
 
+def _move(client, binding, status="in_progress", expected_revision=1, issue_id=ISSUE):
+    """One cross-column move exactly as the board sends it."""
+    return client.patch(
+        f"{TASKS}/{issue_id}/status", params=binding,
+        json={"status": status, "expected_revision": expected_revision},
+    )
+
+
+def _post(client, binding, content="Looks good", issue_id=ISSUE, **extra):
+    """One new comment exactly as the detail pane sends it."""
+    return client.post(f"{TASKS}/{issue_id}/comments", params=binding, json={"content": content, **extra})
+
+
+def _personal(tmp_path, monkeypatch, upstream, role="editor"):
+    """A caller whose own personal profile is the effective source."""
+    client, _, _ = _client(tmp_path, monkeypatch, upstream, defaults=False, role=role)
+    return client, _binding(_custom(client))
+
+
+def _writes(upstream):
+    return [call for call in upstream.calls if call["method"] != "GET"]
+
+
+def _switch_to_second_profile(session_factory, owner_id, second):
+    """What POST /profiles/{B}/activate does once its connection check passed."""
+    with session_factory() as other:
+        multica_service._lock_owner(other, owner_id)
+        multica_service._set_active_profile(other, owner_id, multica_service._require_profile(
+            other, owner_id, second["id"]))
+        multica_service._sync_projection(other, owner_id)
+        other.commit()
+
+
 def _code(response):
     body = response.json()["detail"]
     assert set(body) == {"code", "message"}, body
@@ -300,6 +395,12 @@ def test_route_signatures_stay_stable():
         "list_multica_task_comments": (
             "response", "issue_id", "profile_id", "revision", "before", "before_id", "db", "current_user",
         ),
+        "update_multica_task_status": (
+            "response", "issue_id", "body", "profile_id", "revision", "db", "current_user",
+        ),
+        "create_multica_task_comment": (
+            "response", "issue_id", "body", "profile_id", "revision", "db", "current_user",
+        ),
     }
     signatures = {}
     for name, parameters in expected.items():
@@ -308,32 +409,40 @@ def test_route_signatures_stay_stable():
         assert tuple(signature) == parameters
         assert isinstance(signature["db"].default, Depends)
         assert isinstance(signature["current_user"].default, Depends)
-    for name in ("get_multica_task", "list_multica_task_comments"):
+    for name in ("get_multica_task", "list_multica_task_comments",
+                 "update_multica_task_status", "create_multica_task_comment"):
         assert signatures[name]["issue_id"].annotation is UUID
+    # The route layer owns no business types beyond the two narrow request bodies.
+    assert signatures["update_multica_task_status"]["body"].annotation is MulticaTaskStatusUpdate
+    assert signatures["create_multica_task_comment"]["body"].annotation is MulticaTaskCommentCreate
 
     # Query constraints are asserted on the published contract the frontend consumes.
     from app.main import app
 
     spec = app.openapi()
     paths = [TASKS, f"{TASKS}/{{issue_id}}", f"{TASKS}/{{issue_id}}/comments"]
+    write_paths = [f"{TASKS}/{{issue_id}}/status", paths[2]]
 
-    def parameter(path, name):
-        return next(item for item in spec["paths"][path]["get"]["parameters"] if item["name"] == name)
+    def parameter(path, name, method="get"):
+        return next(item for item in spec["paths"][path][method]["parameters"] if item["name"] == name)
+
+    def assert_pinned_binding(path, method):
+        operation = spec["paths"][path][method]
+        assert operation["security"] == [{"HTTPBearer": []}]
+        assert parameter(path, "profile_id", method)["required"] is True
+        assert parameter(path, "revision", method)["required"] is True
+        assert parameter(path, "revision", method)["schema"]["minimum"] == 1
 
     for path in paths:
-        operation = spec["paths"][path]["get"]
-        assert operation["security"] == [{"HTTPBearer": []}]
-        assert parameter(path, "profile_id")["required"] is True
-        assert parameter(path, "revision")["required"] is True
-        assert parameter(path, "revision")["schema"]["minimum"] == 1
-    for path in paths[1:]:
-        issue_id = parameter(path, "issue_id")
+        assert_pinned_binding(path, "get")
+    for path in write_paths:
+        assert_pinned_binding(path, "patch" if path.endswith("/status") else "post")
+    for path, method in [(paths[1], "get"), (paths[2], "get"), (paths[2], "post"), (write_paths[0], "patch")]:
+        issue_id = parameter(path, "issue_id", method)
         assert issue_id["in"] == "path" and issue_id["schema"]["format"] == "uuid"
     status = parameter(TASKS, "status")
     assert status["required"] is False
-    assert status["schema"]["anyOf"][0]["enum"] == [
-        "backlog", "todo", "in_progress", "in_review", "blocked", "done",
-    ]
+    assert status["schema"]["anyOf"][0]["enum"] == LANES
     offset = parameter(TASKS, "offset")["schema"]
     assert (offset["minimum"], offset["default"]) == (0, 0)
     limit = parameter(TASKS, "limit")["schema"]
@@ -350,10 +459,48 @@ def test_route_signatures_stay_stable():
             "$ref": "#/components/schemas/MulticaTaskErrorOut",
         }
 
+    # The two writes: the same pinned binding, the same error body, and the
+    # documented success shapes (card for a move, the created comment for a post).
+    schemas = spec["components"]["schemas"]
+    patch = spec["paths"][write_paths[0]]["patch"]
+    post = spec["paths"][write_paths[1]]["post"]
+    assert set(spec["paths"][write_paths[1]]) == {"get", "post"}  # the existing read is untouched
+    for operation, code, model in ((patch, "200", "MulticaTaskCardOut"),
+                                   (post, "201", "MulticaTaskCommentOut")):
+        assert operation["requestBody"]["required"] is True
+        assert operation["responses"][code]["content"]["application/json"]["schema"] == {
+            "$ref": f"#/components/schemas/{model}",
+        }
+        for error in ("403", "404", "409", "429", "502"):
+            assert operation["responses"][error]["content"]["application/json"]["schema"] == {
+                "$ref": "#/components/schemas/MulticaTaskErrorOut",
+            }
+    assert schemas["MulticaTaskStatusUpdate"]["required"] == ["status", "expected_revision"]
+    assert schemas["MulticaTaskStatusUpdate"]["additionalProperties"] is False
+    assert schemas["MulticaTaskStatusUpdate"]["properties"]["status"]["enum"] == LANES
+    revision = schemas["MulticaTaskStatusUpdate"]["properties"]["expected_revision"]
+    assert (revision["type"], revision["minimum"]) == ("integer", 1)
+    assert schemas["MulticaTaskCommentCreate"]["required"] == ["content"]
+    assert schemas["MulticaTaskCommentCreate"]["additionalProperties"] is False
+    content = schemas["MulticaTaskCommentCreate"]["properties"]["content"]
+    # Upstream v0.11.0 has no native limit on a member comment; 4000 is the app's.
+    assert (content["type"], content["minLength"], content["maxLength"]) == ("string", 1, 4000)
+    # The task revision rides on every card and is optional: null means "do not
+    # offer a move", never a guessed number.
+    card_revision = schemas["MulticaTaskCardOut"]["properties"]["issue_revision"]
+    assert "issue_revision" not in schemas["MulticaTaskCardOut"]["required"]
+    assert card_revision["anyOf"][0] == {"type": "integer", "minimum": 1}
 
-@pytest.mark.parametrize("path", [TASKS, f"{TASKS}/{ISSUE}", f"{TASKS}/{ISSUE}/comments"])
+
+@pytest.mark.parametrize(("method", "path", "json"), [
+    ("GET", TASKS, None),
+    ("GET", f"{TASKS}/{ISSUE}", None),
+    ("GET", f"{TASKS}/{ISSUE}/comments", None),
+    ("PATCH", f"{TASKS}/{ISSUE}/status", {"status": "done", "expected_revision": 1}),
+    ("POST", f"{TASKS}/{ISSUE}/comments", {"content": "ok"}),
+])
 def test_task_routes_inherit_the_unchanged_super_assistant_menu_guard(
-    client, db, admin_user, auth_headers, path,
+    client, db, admin_user, auth_headers, method, path, json,
 ):
     from app.auth.models import RoleMenuPermission
 
@@ -361,7 +508,9 @@ def test_task_routes_inherit_the_unchanged_super_assistant_menu_guard(
     db.add(RoleMenuPermission(role="editor", menu_keys=["overview"]))
     db.commit()
 
-    response = client.get(path, params={"profile_id": "profile", "revision": 1}, headers=auth_headers)
+    response = client.request(
+        method, path, params={"profile_id": "profile", "revision": 1}, json=json, headers=auth_headers,
+    )
 
     assert response.status_code == 403
     assert response.json()["detail"]["code"] == "MENU_ACCESS_DENIED"
@@ -395,12 +544,13 @@ def test_list_sends_the_pinned_query_and_returns_only_card_fields(tmp_path, monk
     assert set(body["items"][0]) == CARD_KEYS
 
 
-def test_list_projects_allowlisted_fields_and_never_fans_out_for_names(tmp_path, monkeypatch):
+def test_list_projects_allowlisted_fields_and_only_reads_the_assignee_directory(tmp_path, monkeypatch):
     upstream = _Upstream()
     upstream.rows = [_issue(
         1, workspace_id="ws-default", status="in_review_2", status_name="Pending review",
-        status_category="in_review", assignee_type="agent", assignee_id=AGENT,
+        assignee_type="agent", assignee_id=AGENT,
     )]
+    upstream.agents = [{"id": AGENT, "workspace_id": "ws-default", "name": "Reviewer"}]
     client, _, _ = _admin(tmp_path, monkeypatch, upstream)
     binding = _source(client)
     upstream.calls.clear()
@@ -413,10 +563,14 @@ def test_list_projects_allowlisted_fields_and_never_fans_out_for_names(tmp_path,
     assert card == {
         "id": ISSUE, "identifier": "WS-1", "title": "Task 1", "status": "in_review_2",
         "priority": "high", "assignee_id": AGENT, "assignee_type": "agent",
-        "assignee_name": None,  # names are resolved on detail only
+        "assignee_name": "Reviewer",  # one read of the agent directory names the page
         "project_id": PROJECT, "project_name": None, "status_name": "Pending review",
         "due_date": "2026-12-01", "updated_at": "2026-11-02T03:04:05Z",
+        "issue_revision": 1,
     }
+    # The page itself, then one directory read: never a read per card, never a
+    # project read (a project is not guessed into a team).
+    assert upstream.paths() == ["/api/issues", "/api/agents"]
     assert "status" not in upstream.calls[0]["query"]
     for raw in ("raw", "metadata", "properties", "reactions", "attachments", "source_context", "creator"):
         assert raw not in response.text
@@ -552,6 +706,211 @@ def test_list_without_a_lane_accepts_any_status(tmp_path, monkeypatch):
 
 
 # ---------------------------------------------------------------------------
+# Shape: the task revision on every card
+# ---------------------------------------------------------------------------
+
+
+def test_cards_carry_the_upstream_issue_revision_on_list_detail_and_children(tmp_path, monkeypatch):
+    upstream = _Upstream()
+    upstream.rows = [_issue(1, workspace_id="ws-default", revision=7)]
+    upstream.details[ISSUE] = _issue(1, workspace_id="ws-default", revision=7)
+    upstream.children[ISSUE] = [
+        _issue(2, id=CHILD, workspace_id="ws-default", parent_issue_id=ISSUE, revision=3),
+    ]
+    client, _, _ = _admin(tmp_path, monkeypatch, upstream)
+    binding = _source(client)
+
+    assert [card["issue_revision"] for card in client.get(TASKS, params=binding).json()["items"]] == [7]
+    body = _detail(client, binding).json()
+
+    # It is the task's own revision, separate from the profile revision in the query.
+    assert body["issue_revision"] == 7
+    assert [child["issue_revision"] for child in body["children"]] == [3]
+
+
+@pytest.mark.parametrize("raw", [
+    pytest.param(None, id="missing"),
+    pytest.param("3", id="string"),
+    pytest.param(3.0, id="float"),
+    pytest.param(True, id="bool"),
+    pytest.param(0, id="zero"),  # the pinned native revision starts at 1
+    pytest.param(-1, id="negative"),
+    pytest.param({"n": 3}, id="object"),
+])
+def test_an_unusable_upstream_revision_leaves_issue_revision_null(tmp_path, monkeypatch, raw):
+    upstream = _Upstream()
+    row = _issue(1, workspace_id="ws-default")
+    if raw is None:
+        del row["revision"]
+    else:
+        row["revision"] = raw
+    upstream.rows = [row]
+    upstream.details[ISSUE] = row
+    client, _, _ = _admin(tmp_path, monkeypatch, upstream)
+    binding = _source(client)
+
+    # "missing/malformed => UI no move": a card never invents a revision.
+    assert client.get(TASKS, params=binding).json()["items"][0]["issue_revision"] is None
+    assert _detail(client, binding).json()["issue_revision"] is None
+
+
+# ---------------------------------------------------------------------------
+# Shape: who a card is assigned to (list pages only, always optional)
+# ---------------------------------------------------------------------------
+
+
+def test_list_names_assignees_per_kind_that_occurs_and_never_guesses_projects(tmp_path, monkeypatch):
+    upstream = _Upstream()
+    upstream.rows = [
+        _issue(1, id=_id(101), workspace_id="ws-default", assignee_type="squad", assignee_id=SQUAD),
+        _issue(2, id=_id(102), workspace_id="ws-default", assignee_type="member", assignee_id=MEMBER),
+        _issue(3, id=ISSUE, workspace_id="ws-default", assignee_type="agent", assignee_id=AGENT),
+        _issue(4, id=_id(104), workspace_id="ws-default", assignee_type=None, assignee_id=None),
+        # Dropped before any lookup is planned: a foreign row never steers a read.
+        _issue(5, id=_id(105), workspace_id="ws-other", assignee_type="agent", assignee_id=_id(81)),
+        _issue(6, id=_id(106), workspace_id="ws-default", assignee_type="robot", assignee_id=_id(82)),
+    ]
+    upstream.agents = [{"id": AGENT, "workspace_id": "ws-default", "name": "Reviewer"},
+                       {"id": _id(83), "workspace_id": "ws-other", "name": "Foreign agent"}]
+    upstream.members = [{"id": _id(60), "workspace_id": "ws-default", "user_id": MEMBER, "name": "Mia",
+                         "email": "mia@example.test", "role": "admin"}]
+    upstream.squads = [{"id": SQUAD, "workspace_id": "ws-default", "name": "Core squad"}]
+    upstream.projects[PROJECT] = {"id": PROJECT, "workspace_id": "ws-default", "title": "Platform"}
+    client, _, _ = _admin(tmp_path, monkeypatch, upstream)
+    binding = _source(client)
+    upstream.calls.clear()
+
+    response = client.get(TASKS, params=binding)
+
+    assert response.status_code == 200, response.text
+    cards = {card["id"]: card for card in response.json()["items"]}
+    assert [(card["assignee_type"], card["assignee_name"]) for card in cards.values()] == [
+        ("squad", "Core squad"), ("member", "Mia"), ("agent", "Reviewer"),
+        (None, None),  # unassigned
+        ("robot", None),  # an unknown kind is assigned, with no name to show
+    ]
+    # Every project keeps its id and never gets a name here: no lookup, no guess.
+    assert {card["project_name"] for card in cards.values()} == {None}
+    assert all(card["project_id"] == PROJECT for card in cards.values())
+    # One read per kind that occurs among the verified rows; nothing per card.
+    assert upstream.paths() == [
+        "/api/issues", "/api/agents", "/api/workspaces/ws-default/members", "/api/squads",
+    ]
+    timeouts = {call["path"]: call["timeout"] for call in upstream.calls}
+    assert timeouts["/api/issues"] == multica_client._TIMEOUT_SECONDS
+    assert all(timeouts[path] == multica_tasks.ENRICHMENT_TIMEOUT_SECONDS for path in upstream.paths()[1:])
+    # Only display names leave the gateway.
+    for raw in ("Foreign agent", "mia@example.test", '"admin"', "Platform"):
+        assert raw not in response.text
+
+
+def test_list_reads_no_directory_for_kinds_that_do_not_occur(tmp_path, monkeypatch):
+    upstream = _Upstream()
+    upstream.agents = [{"id": AGENT, "workspace_id": "ws-default", "name": "Reviewer"}]
+    client, _, _ = _admin(tmp_path, monkeypatch, upstream)
+    binding = _source(client)
+
+    upstream.rows = [_issue(1, workspace_id="ws-default", assignee_type="agent", assignee_id=AGENT)]
+    upstream.calls.clear()
+    assert [card["assignee_name"] for card in client.get(TASKS, params=binding).json()["items"]] == ["Reviewer"]
+    assert upstream.paths() == ["/api/issues", "/api/agents"]  # no members or squads read
+
+    upstream.rows = [_issue(1, workspace_id="ws-default", assignee_type=None, assignee_id=None)]
+    upstream.calls.clear()
+    assert [card["assignee_name"] for card in client.get(TASKS, params=binding).json()["items"]] == [None]
+    assert upstream.paths() == ["/api/issues"]  # nothing is assigned: no read at all
+
+
+@pytest.mark.parametrize(("label", "outcome"), [
+    ("rate limited", _Response(429, {"error": "rate limited"})),
+    ("server error", _Response(500, {"error": "boom for mul-secret"})),
+    ("not JSON", _Response(200, None, text="<html>mul-secret</html>")),
+    ("wrong shape", {"agents": "not-a-list"}),
+    ("read timeout", httpx.ReadTimeout("mul-secret")),
+])
+def test_a_failed_list_lookup_never_fails_or_blanks_the_page(tmp_path, monkeypatch, label, outcome):
+    upstream = _Upstream()
+    upstream.rows = [_issue(1, assignee_type="agent", assignee_id=AGENT)]
+    if isinstance(outcome, dict):
+        upstream.agents = outcome
+    else:
+        upstream.overrides["/api/agents"] = outcome
+    client, binding = _personal(tmp_path, monkeypatch, upstream)
+    provider._daily_limit.clear()
+
+    response = client.get(TASKS, params=binding)
+
+    # Unlike the detail path, a list never surfaces a lookup's rate limit: the
+    # verified cards stay and only the name is missing.
+    assert response.status_code == 200, label
+    assert [(card["assignee_id"], card["assignee_name"]) for card in response.json()["items"]] == [(AGENT, None)]
+    assert CUSTOM["token"] not in response.text and "mul-secret" not in response.text
+    assert provider.daily_limit_reached() is False
+
+
+def test_list_lookups_stop_at_the_shared_budget_and_never_read_per_card(tmp_path, monkeypatch):
+    upstream = _Upstream()
+    upstream.rows = [
+        _issue(number, id=_id(100 + number), assignee_type="agent", assignee_id=_id(200 + number))
+        for number in range(25)
+    ]
+    upstream.agents = [
+        {"id": _id(200 + number), "workspace_id": "ws-1", "name": f"Agent {number}"} for number in range(25)
+    ]
+    client, binding = _personal(tmp_path, monkeypatch, upstream)
+    upstream.calls.clear()
+
+    cards = client.get(TASKS, params=binding).json()["items"]
+
+    assert [card["assignee_name"] for card in cards] == [f"Agent {number}" for number in range(25)]
+    assert upstream.paths() == ["/api/issues", "/api/agents"]
+
+    monkeypatch.setattr(multica_tasks, "ENRICHMENT_BUDGET_SECONDS", 0.0)
+    upstream.calls.clear()
+    cards = client.get(TASKS, params=binding).json()["items"]
+
+    assert upstream.paths() == ["/api/issues"]
+    assert all(card["assignee_id"] and card["assignee_name"] is None for card in cards)
+
+
+def test_list_lookup_rows_from_another_workspace_never_name_anything(tmp_path, monkeypatch):
+    upstream = _Upstream()
+    upstream.rows = [_issue(1, assignee_type="agent", assignee_id=AGENT)]
+    upstream.agents = [{"id": AGENT, "workspace_id": "ws-other", "name": "Foreign agent"}]
+    client, binding = _personal(tmp_path, monkeypatch, upstream)
+
+    response = client.get(TASKS, params=binding)
+
+    card = response.json()["items"][0]
+    assert (card["assignee_id"], card["assignee_name"]) == (AGENT, None)
+    assert "Foreign agent" not in response.text
+
+
+def test_list_rechecks_the_source_after_its_optional_lookups(tmp_path, monkeypatch):
+    upstream = _Upstream()
+    upstream.rows = [_issue(1, assignee_type="agent", assignee_id=AGENT)]
+    upstream.agents = [{"id": AGENT, "workspace_id": "ws-1", "name": "Reviewer"}]
+    client, session_factory, _ = _client(tmp_path, monkeypatch, upstream, defaults=False)
+    first = _custom(client, name="A")
+    second = _create(client, name="B", workspace_id="ws-2")
+    binding = _binding(first)
+
+    # The owner switches profile in another tab while the page's name read is in flight.
+    upstream.on_request = lambda: (
+        _switch_to_second_profile(session_factory, "user-1", second)
+        if upstream.calls[-1]["path"] == "/api/agents" else None
+    )
+
+    response = client.get(TASKS, params=binding)
+
+    # The recheck follows the last HTTP call, so the old space's cards and names
+    # are never handed to the new one.
+    assert response.status_code == 409
+    assert _code(response) == "MULTICA_TASK_SOURCE_CHANGED"
+    assert "items" not in response.text and "Reviewer" not in response.text
+
+
+# ---------------------------------------------------------------------------
 # Shape: detail
 # ---------------------------------------------------------------------------
 
@@ -588,7 +947,7 @@ def test_detail_extends_card_with_validated_children_names_labels_and_core(tmp_p
         "id": ISSUE, "identifier": "WS-1", "title": "Task 1", "status": "in_review_2", "priority": "high",
         "assignee_id": AGENT, "assignee_type": "agent", "assignee_name": "Reviewer",
         "project_id": PROJECT, "project_name": "Platform", "status_name": "Pending review",
-        "due_date": "2026-12-01", "updated_at": "2026-11-02T03:04:05Z",
+        "due_date": "2026-12-01", "updated_at": "2026-11-02T03:04:05Z", "issue_revision": 1,
     }
     assert set(body) == CARD_KEYS | {
         "description", "children", "web_url", "start_date", "created_at", "labels",
@@ -1273,7 +1632,7 @@ def test_read_paths_never_write_multica_tables_and_only_use_get(tmp_path, monkey
     upstream.agents = [{"id": AGENT, "workspace_id": "ws-1", "name": "Reviewer"}]
     upstream.comments = [_comment()]
     client, _, engine = _client(tmp_path, monkeypatch, upstream, role="admin", user_id="admin-1")
-    def assert_reads_are_pure(binding, issue_id):
+    def assert_reads_are_pure(binding, issue_id, list_reads):
         before = _snapshot(engine)
         upstream.calls.clear()
         assert client.get(TASKS, params=binding).status_code == 200
@@ -1281,12 +1640,15 @@ def test_read_paths_never_write_multica_tables_and_only_use_get(tmp_path, monkey
         assert _comments(client, binding, issue_id).status_code == 200
         assert _snapshot(engine) == before  # reads never write
         assert {call["method"] for call in upstream.calls} == {"GET"}
-        assert len(upstream.calls) == 7  # list 1, detail 3, comments 3: no fan-out
+        # list 1 + its directory reads, detail 4 or 3, comments 2 or 3: no fan-out.
+        assert len(upstream.calls) == 6 + list_reads
 
     # The shared binding must be read first: activating a custom profile is
-    # itself a real source switch that makes it stale.
-    assert_reads_are_pure(_source(client), ISSUE)
-    assert_reads_are_pure(_binding(_custom(client)), CHILD)
+    # itself a real source switch that makes it stale. Its only verified row is
+    # unassigned, so the list reads no directory at all.
+    assert_reads_are_pure(_source(client), ISSUE, list_reads=1)
+    # The custom binding's verified row names an agent: exactly one directory read.
+    assert_reads_are_pure(_binding(_custom(client)), CHILD, list_reads=2)
 
 
 def test_no_db_transaction_is_open_during_any_upstream_call(tmp_path, monkeypatch):
@@ -1397,3 +1759,744 @@ def test_rate_limit_on_an_optional_lookup_is_reported_not_swallowed(tmp_path, mo
 
     assert response.status_code == 429
     assert _code(response) == "MULTICA_TASK_RATE_LIMIT"
+
+
+# ---------------------------------------------------------------------------
+# Writes: gated before any upstream I/O
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize("role", ["viewer", "guest"])  # a read-only role and a custom role
+@pytest.mark.parametrize(("label", "call"), [("status", _move), ("comment", _post)])
+def test_writes_require_an_admin_or_editor_role_before_any_upstream_call(
+    tmp_path, monkeypatch, role, label, call,
+):
+    upstream = _Upstream()
+    upstream.details[ISSUE] = _issue(1)
+    client, binding = _personal(tmp_path, monkeypatch, upstream, role=role)
+    upstream.calls.clear()
+
+    response = call(client, binding)
+
+    assert response.status_code == 403, label
+    assert _code(response) == "MULTICA_TASK_WRITE_FORBIDDEN"
+    assert response.headers["cache-control"] == "no-store"
+    assert upstream.calls == []  # not even the ownership read
+
+
+@pytest.mark.parametrize(("label", "call"), [("status", _move), ("comment", _post)])
+def test_the_shared_default_is_read_only_for_everyone_including_admins(tmp_path, monkeypatch, label, call):
+    upstream = _Upstream()
+    upstream.details[ISSUE] = _issue(1, workspace_id="ws-default")
+    client, _, _ = _client(tmp_path, monkeypatch, upstream, role="admin", user_id="admin-1")
+    binding = _source(client)
+    upstream.calls.clear()
+    decrypted = []
+    monkeypatch.setattr(multica_service, "decrypt_token", lambda config: decrypted.append(config))
+
+    response = call(client, binding)
+
+    assert response.status_code == 403, label
+    assert _code(response) == "MULTICA_TASK_WRITE_FORBIDDEN"
+    assert upstream.calls == []  # not even the ownership read
+    assert decrypted == []       # and the shared PAT is never decrypted for a write
+    assert DEFAULTS["token"] not in response.text
+
+
+@pytest.mark.parametrize("body", [
+    {},                                              # both fields are required
+    {"status": "done"},                              # expected_revision is required
+    {"expected_revision": 1},                        # status is required
+    {"status": None, "expected_revision": 1},
+    {"status": "done", "expected_revision": None},
+    {"status": "done", "expected_revision": 0},      # the pinned native revision starts at 1
+    {"status": "done", "expected_revision": -1},
+    {"status": "done", "expected_revision": "1"},    # strict: a JSON string is not a revision
+    {"status": "done", "expected_revision": 1.0},    # strict: a float is not a revision
+    {"status": "done", "expected_revision": True},   # a bool is not a revision
+    {"status": "done", "expected_revision": 1.5},
+    # Not one of the six columns, whatever upstream itself would accept.
+    {"status": "cancelled", "expected_revision": 1},
+    {"status": "in_review_2", "expected_revision": 1},  # a legal native custom key
+    {"status": "Done", "expected_revision": 1},
+    {"status": " done", "expected_revision": 1},
+    {"status": "", "expected_revision": 1},
+    # Fields the gateway must never forward, even next to a valid move.
+    {"status": "done", "expected_revision": 1, "position": 1.0},
+    {"status": "done", "expected_revision": 1, "assignee_id": AGENT},
+    {"status": "done", "expected_revision": 1, "assignee_type": "agent"},
+    {"status": "done", "expected_revision": 1, "project_id": PROJECT},
+    {"status": "done", "expected_revision": 1, "suppress_run": True},
+    {"status": "done", "expected_revision": 1, "handoff_note": "x"},
+    {"status": "done", "expected_revision": 1, "title": "renamed"},
+    {"status": "done", "expected_revision": 1, "stop_previous_assignee_runs": True},
+])
+def test_a_move_body_is_validated_before_any_upstream_call(tmp_path, monkeypatch, body):
+    upstream = _Upstream()
+    upstream.details[ISSUE] = _issue(1)
+    client, binding = _personal(tmp_path, monkeypatch, upstream)
+    upstream.calls.clear()
+
+    response = client.patch(STATUS_PATH, params=binding, json=body)
+
+    assert response.status_code == 422, body
+    assert upstream.calls == []
+
+
+@pytest.mark.parametrize("content", [
+    "", " ", "\n\t ", "\u3000",         # blank once trimmed
+    "x" * 4001,                          # the app limit; upstream v0.11.0 itself has none
+    "a\x00b", "\x00",                    # a literal NUL: the draft must be exactly what is posted
+])
+def test_comment_content_is_validated_before_any_upstream_call(tmp_path, monkeypatch, content):
+    upstream = _Upstream()
+    upstream.details[ISSUE] = _issue(1)
+    client, binding = _personal(tmp_path, monkeypatch, upstream)
+    upstream.calls.clear()
+
+    response = _post(client, binding, content)
+
+    assert response.status_code == 422
+    assert upstream.calls == []
+
+
+@pytest.mark.parametrize("extra", [
+    {"author_id": MEMBER}, {"author_type": "agent"},
+    {"type": "progress_update"}, {"parent_id": COMMENT},
+    {"attachment_ids": [_id(31)]}, {"attachments": [{"url": "http://127.0.0.1:8080/a"}]},
+    {"suppress_agent_ids": [AGENT]}, {"steer_task_ids": [_id(71)]}, {"steer": True},
+    {"quick_action_id": _id(41)}, {"source_task_id": "task-raw"},
+])
+def test_comment_fields_beyond_content_are_rejected_before_any_upstream_call(tmp_path, monkeypatch, extra):
+    upstream = _Upstream()
+    upstream.details[ISSUE] = _issue(1)
+    client, binding = _personal(tmp_path, monkeypatch, upstream)
+    upstream.calls.clear()
+
+    response = _post(client, binding, **extra)
+
+    assert response.status_code == 422, extra
+    assert upstream.calls == []
+
+
+def test_a_comment_without_content_is_rejected_before_any_upstream_call(tmp_path, monkeypatch):
+    upstream = _Upstream()
+    upstream.details[ISSUE] = _issue(1)
+    client, binding = _personal(tmp_path, monkeypatch, upstream)
+    upstream.calls.clear()
+
+    for body in ({}, {"content": None}):
+        assert client.post(COMMENT_PATH, params=binding, json=body).status_code == 422
+    assert upstream.calls == []
+
+
+@pytest.mark.parametrize("missing", ["profile_id", "revision"])
+@pytest.mark.parametrize(("method", "path", "body"), [
+    ("PATCH", STATUS_PATH, {"status": "done", "expected_revision": 1}),
+    ("POST", COMMENT_PATH, {"content": "ok"}),
+])
+def test_writes_require_profile_id_and_revision_like_the_reads(tmp_path, monkeypatch, missing, method, path, body):
+    upstream = _Upstream()
+    upstream.details[ISSUE] = _issue(1)
+    client, binding = _personal(tmp_path, monkeypatch, upstream)
+    del binding[missing]
+    upstream.calls.clear()
+
+    response = client.request(method, path, params=binding, json=body)
+
+    assert response.status_code == 422
+    assert upstream.calls == []
+
+
+@pytest.mark.parametrize(("method", "path", "body"), [
+    ("PATCH", f"{TASKS}/not-a-uuid/status", {"status": "done", "expected_revision": 1}),
+    ("POST", f"{TASKS}/WS-1/comments", {"content": "ok"}),
+])
+def test_a_non_uuid_issue_path_never_reaches_upstream_on_a_write(tmp_path, monkeypatch, method, path, body):
+    upstream = _Upstream()
+    client, binding = _personal(tmp_path, monkeypatch, upstream)
+    upstream.calls.clear()
+
+    assert client.request(method, path, params=binding, json=body).status_code == 422
+    assert upstream.calls == []
+
+
+# ---------------------------------------------------------------------------
+# Writes: cross-column move
+# ---------------------------------------------------------------------------
+
+
+def test_a_move_proves_ownership_then_sends_only_status_and_expected_revision(tmp_path, monkeypatch):
+    upstream = _Upstream()
+    upstream.details[ISSUE] = _issue(1)
+    client, binding = _personal(tmp_path, monkeypatch, upstream)
+    upstream.calls.clear()
+
+    response = _move(client, binding, "in_progress", 1)
+
+    assert response.status_code == 200, response.text
+    assert response.headers["cache-control"] == "no-store"
+    assert [(call["method"], call["path"]) for call in upstream.calls] == [
+        ("GET", f"/api/issues/{ISSUE}"), ("PUT", f"/api/issues/{ISSUE}"),
+    ]
+    write = upstream.calls[1]
+    # No position, no neighbour, no assignee, no run or handoff flag: exactly the
+    # two fields of the pinned contract.
+    assert write["json"] == {"status": "in_progress", "expected_revision": 1}
+    assert write["query"] == {}
+    assert write["auth"] == f"Bearer {CUSTOM['token']}"
+    assert write["workspace"] == "ws-1"
+    assert write["timeout"] == multica_client._TIMEOUT_SECONDS
+    body = response.json()
+    assert set(body) == CARD_KEYS
+    assert (body["id"], body["status"], body["issue_revision"]) == (ISSUE, "in_progress", 2)
+    for raw in ("metadata", "properties", "reactions", "attachments", "source_context", "creator", "run_outcome"):
+        assert raw not in response.text
+
+
+@pytest.mark.parametrize("status", LANES)
+def test_every_column_is_a_legal_target_and_the_move_shows_on_the_next_read(tmp_path, monkeypatch, status):
+    current = next(lane for lane in LANES if lane != status)
+    upstream = _Upstream()
+    upstream.details[ISSUE] = _issue(1, status=current)
+    client, binding = _personal(tmp_path, monkeypatch, upstream)
+
+    moved = _move(client, binding, status, 1)
+
+    assert moved.status_code == 200, moved.text
+    assert moved.json()["status"] == status
+    detail = _detail(client, binding).json()
+    assert (detail["status"], detail["issue_revision"]) == (status, 2)
+
+
+@pytest.mark.parametrize(("shape", "detail"), [
+    ("upstream 404", _Response(404, {"error": "issue not found"})),
+    ("another issue's body", _issue(1, id=OTHER)),
+    ("foreign workspace", _issue(1, workspace_id="ws-2")),
+    ("no id", {"workspace_id": "ws-1", "title": "x"}),
+])
+@pytest.mark.parametrize(("verb", "call"), [("status", _move), ("comment", _post)])
+def test_writes_prove_ownership_before_anything_is_sent(tmp_path, monkeypatch, shape, detail, verb, call):
+    upstream = _Upstream()
+    upstream.details[ISSUE] = detail
+    client, binding = _personal(tmp_path, monkeypatch, upstream)
+    upstream.calls.clear()
+
+    response = call(client, binding)
+
+    assert response.status_code == 404, (verb, shape)
+    assert _code(response) == "MULTICA_TASK_NOT_FOUND"
+    assert upstream.paths() == [f"/api/issues/{ISSUE}"]  # the read alone
+
+
+def test_a_stale_revision_is_a_known_conflict_and_nothing_is_sent(tmp_path, monkeypatch):
+    upstream = _Upstream()
+    upstream.details[ISSUE] = _issue(1, revision=2)  # moved on since the card was loaded
+    client, binding = _personal(tmp_path, monkeypatch, upstream)
+    upstream.calls.clear()
+
+    response = _move(client, binding, "done", 1)
+
+    assert response.status_code == 409
+    assert _code(response) == "MULTICA_TASK_ISSUE_CONFLICT"
+    assert response.headers["cache-control"] == "no-store"
+    assert upstream.paths() == [f"/api/issues/{ISSUE}"]
+    assert upstream.details[ISSUE]["status"] == "todo"
+
+
+def test_a_revision_conflict_on_the_write_itself_is_issue_conflict(tmp_path, monkeypatch):
+    upstream = _Upstream()
+    upstream.details[ISSUE] = _issue(1)
+    client, binding = _personal(tmp_path, monkeypatch, upstream)
+
+    # Someone moves the task between the ownership read and the write.
+    def move_elsewhere():
+        if upstream.calls[-1]["method"] == "PUT":
+            upstream.details[ISSUE].update(status="blocked", revision=2)
+
+    upstream.on_request = move_elsewhere
+    response = _move(client, binding, "done", 1)
+
+    assert response.status_code == 409
+    assert _code(response) == "MULTICA_TASK_ISSUE_CONFLICT"
+    assert len(_writes(upstream)) == 1  # refused once, never retried
+
+
+@pytest.mark.parametrize("raw", [
+    pytest.param(None, id="missing"),
+    pytest.param("2", id="string"),
+    pytest.param(2.0, id="float"),
+    pytest.param(True, id="bool"),
+    pytest.param(0, id="zero"),  # the pinned native revision starts at 1
+    pytest.param(-1, id="negative"),
+])
+def test_a_move_fails_closed_when_the_preflight_revision_cannot_be_proven(tmp_path, monkeypatch, raw):
+    upstream = _Upstream()
+    upstream.details[ISSUE] = _issue(1)
+    if raw is None:
+        del upstream.details[ISSUE]["revision"]
+    else:
+        upstream.details[ISSUE]["revision"] = raw
+    client, binding = _personal(tmp_path, monkeypatch, upstream)
+    upstream.calls.clear()
+
+    response = _move(client, binding, "done", 2)
+
+    # The pinned IssueResponse always carries a usable revision. Without one the
+    # precondition is unprovable and the answer unverifiable: nothing is sent,
+    # and it is reported as an upstream read problem, not as a write outcome.
+    assert response.status_code == 502
+    assert _code(response) == "MULTICA_TASK_UPSTREAM_ERROR"
+    assert upstream.paths() == [f"/api/issues/{ISSUE}"]
+    assert upstream.details[ISSUE]["status"] == "todo"
+
+
+@pytest.mark.parametrize("current", [
+    "todo",          # already in the target column
+    "cancelled",     # outside the six columns: not a move this contract covers
+    "in_review_2",   # a workspace custom status
+    "Done",
+    "",
+])
+def test_a_same_state_or_unsupported_current_status_is_refused_without_sending(tmp_path, monkeypatch, current):
+    upstream = _Upstream()
+    upstream.details[ISSUE] = _issue(1, status=current)
+    client, binding = _personal(tmp_path, monkeypatch, upstream)
+    upstream.calls.clear()
+
+    response = _move(client, binding, "todo", 1)
+
+    assert response.status_code == 409, current
+    assert _code(response) == "MULTICA_TASK_WRITE_REJECTED"
+    assert response.headers["cache-control"] == "no-store"
+    assert upstream.paths() == [f"/api/issues/{ISSUE}"]  # ownership only: no write
+    assert upstream.details[ISSUE]["status"] == current
+
+
+@pytest.mark.parametrize(("label", "outcome"), [
+    ("workflow step moved", _Response(409, {
+        "error": "the issue moved to another step", "code": "workflow_step_moved", "step": "review"})),
+    ("target status archived mid-flight", _Response(409, {
+        "error": "the target status was archived while this request was in flight"})),
+    ("status not in workflow", _Response(400, {
+        "error": "not allowed", "code": "status_not_in_workflow", "allowed_statuses": ["todo"]})),
+    ("issue in triage", _Response(400, {"error": "locked", "code": "issue_in_triage"})),
+    ("unknown status", _Response(400, {"error": 'invalid status "done"; valid values: todo'})),
+    ("rejected credential", _Response(401, {"error": "unauthorized"})),
+    ("not a number revision", _Response(400, {"error": "expected_revision must be a positive integer"})),
+])
+def test_other_clear_upstream_rejections_are_write_rejected(tmp_path, monkeypatch, label, outcome):
+    upstream = _Upstream()
+    upstream.details[ISSUE] = _issue(1)
+    client, binding = _personal(tmp_path, monkeypatch, upstream)
+    upstream.writes[("PUT", f"/api/issues/{ISSUE}")] = outcome
+
+    response = _move(client, binding)
+
+    assert response.status_code == 409, label
+    assert _code(response) == "MULTICA_TASK_WRITE_REJECTED"
+    assert len(_writes(upstream)) == 1
+    # The gateway's own words: no upstream sentence is ever relayed.
+    assert set(response.json()["detail"]) == {"code", "message"}
+    for raw in ("workflow", "triage", "valid values", "unauthorized", "archived"):
+        assert raw not in response.json()["detail"]["message"]
+
+
+@pytest.mark.parametrize(("label", "outcome", "status", "code"), [
+    ("upstream forbidden", _Response(403, {"error": "you do not have permission"}), 403,
+     "MULTICA_TASK_WRITE_FORBIDDEN"),
+    ("issue deleted meanwhile", _Response(404, {"error": "issue not found"}), 404,
+     "MULTICA_TASK_NOT_FOUND"),
+])
+def test_upstream_forbidden_and_not_found_keep_their_meaning(tmp_path, monkeypatch, label, outcome, status, code):
+    upstream = _Upstream()
+    upstream.details[ISSUE] = _issue(1)
+    client, binding = _personal(tmp_path, monkeypatch, upstream)
+    upstream.writes[("PUT", f"/api/issues/{ISSUE}")] = outcome
+
+    response = _move(client, binding)
+
+    assert response.status_code == status, label
+    assert _code(response) == code
+    assert len(_writes(upstream)) == 1
+
+
+def _without_revision(**overrides):
+    return {key: value for key, value in _issue(1, **overrides).items() if key != "revision"}
+
+
+@pytest.mark.parametrize(("label", "outcome"), [
+    ("connect timeout", httpx.ConnectTimeout("mul-secret")),
+    ("read timeout", httpx.ReadTimeout("mul-secret")),
+    ("connection reset", httpx.ConnectError("mul-secret")),
+    ("write interrupted", httpx.WriteError("mul-secret")),
+    ("server error", _Response(500, {"error": "failed to update issue for mul-secret"})),
+    ("bad gateway", _Response(502, {"error": "mul-secret"})),
+    ("service unavailable", _Response(503, text="<html>mul-secret</html>")),
+    ("request timeout", _Response(408, {"error": "request timeout"})),
+    ("empty body", _Response(200, {})),
+    ("not JSON", _Response(200, None, text="<html>mul-secret</html>")),
+    ("another issue", _Response(200, _issue(1, id=OTHER, status="in_progress", revision=2))),
+    ("foreign workspace", _Response(200, _issue(1, workspace_id="ws-2", status="in_progress", revision=2))),
+    ("status not applied", _Response(200, _issue(1, status="todo", revision=2))),
+    ("status remapped", _Response(200, _issue(1, status="done", revision=2))),
+    ("revision missing", _Response(200, _without_revision(status="in_progress"))),
+    ("revision not advanced", _Response(200, _issue(1, status="in_progress", revision=1))),
+    ("revision behind", _Response(200, _issue(1, status="in_progress", revision=0))),
+    ("revision malformed", _Response(200, _issue(1, status="in_progress", revision="2"))),
+])
+def test_an_ambiguous_move_is_unknown_and_never_retried(tmp_path, monkeypatch, label, outcome):
+    upstream = _Upstream()
+    upstream.details[ISSUE] = _issue(1)
+    client, binding = _personal(tmp_path, monkeypatch, upstream)
+    upstream.writes[("PUT", f"/api/issues/{ISSUE}")] = outcome
+
+    response = _move(client, binding)
+
+    assert response.status_code == 502, label
+    assert _code(response) == "MULTICA_TASK_WRITE_OUTCOME_UNKNOWN"
+    assert response.headers["cache-control"] == "no-store"
+    # Sent exactly once; nothing of the possibly written card travels back.
+    assert len(_writes(upstream)) == 1
+    assert set(response.json()) == {"detail"}
+    assert CUSTOM["token"] not in response.text and "mul-secret" not in response.text
+
+
+# ---------------------------------------------------------------------------
+# Writes: new comment
+# ---------------------------------------------------------------------------
+
+
+def test_a_comment_proves_ownership_then_posts_content_only(tmp_path, monkeypatch):
+    upstream = _Upstream()
+    upstream.details[ISSUE] = _issue(1)
+    client, binding = _personal(tmp_path, monkeypatch, upstream)
+    upstream.calls.clear()
+
+    response = _post(client, binding, "  Looks good 👍\n")
+
+    assert response.status_code == 201, response.text
+    assert response.headers["cache-control"] == "no-store"
+    assert [(call["method"], call["path"]) for call in upstream.calls] == [
+        ("GET", f"/api/issues/{ISSUE}"), ("POST", f"/api/issues/{ISSUE}/comments"),
+    ]
+    write = upstream.calls[1]
+    # Trimmed, and nothing else: no author, attachment, type or run instruction.
+    assert write["json"] == {"content": "Looks good 👍"}
+    assert write["query"] == {}
+    assert write["auth"] == f"Bearer {CUSTOM['token']}"
+    assert write["workspace"] == "ws-1"
+    assert write["timeout"] == multica_client._TIMEOUT_SECONDS
+    # Multica signed it with the real credential. The name is left to the read
+    # path that follows; the platform display name is never borrowed.
+    assert response.json() == {
+        "id": NEW_COMMENT, "author_name": None, "author_type": "member",
+        "content": "Looks good 👍", "created_at": "2026-11-03T00:00:00Z", "parent_id": None,
+    }
+    for raw in ("email", "role", "revision", "trigger", "supplement"):
+        assert raw not in response.text
+    # The read path then shows it exactly once.
+    assert [item["id"] for item in _comments(client, binding).json()["items"]] == [NEW_COMMENT]
+
+
+def test_comment_content_is_posted_verbatim_up_to_the_app_limit(tmp_path, monkeypatch):
+    upstream = _Upstream()
+    upstream.details[ISSUE] = _issue(1)
+    client, binding = _personal(tmp_path, monkeypatch, upstream)
+    prefix = "# Heading\n\n- [ ] step\n\n`code` **bold** "
+    content = prefix + "x" * (4000 - len(prefix))
+
+    # The app limit is exactly 4000 characters of the trimmed text.
+    assert MulticaTaskCommentCreate(content=content).content == content
+    with pytest.raises(ValidationError):
+        MulticaTaskCommentCreate(content=content + "x")
+
+    response = _post(client, binding, content)
+
+    assert response.status_code == 201, response.text
+    assert _writes(upstream)[-1]["json"] == {"content": content}
+    assert response.json()["content"] == content
+
+
+@pytest.mark.parametrize(("label", "outcome", "status", "code"), [
+    ("empty after NUL strip", _Response(400, {"error": "content is required"}), 409,
+     "MULTICA_TASK_WRITE_REJECTED"),
+    ("machine-written kind refused", _Response(400, {"error": "invalid comment type"}), 409,
+     "MULTICA_TASK_WRITE_REJECTED"),
+    ("agent thread rule", _Response(409, {"error": "comment-triggered tasks cannot create top-level comments"}),
+     409, "MULTICA_TASK_WRITE_REJECTED"),
+    ("issue deleted while waiting", _Response(404, {"error": "issue not found"}), 404,
+     "MULTICA_TASK_NOT_FOUND"),
+    ("upstream forbidden", _Response(403, {"error": "forbidden"}), 403,
+     "MULTICA_TASK_WRITE_FORBIDDEN"),
+    ("server error after insert", _Response(500, {"error": "failed to create comment"}), 502,
+     "MULTICA_TASK_WRITE_OUTCOME_UNKNOWN"),
+    ("read timeout", httpx.ReadTimeout("mul-secret"), 502, "MULTICA_TASK_WRITE_OUTCOME_UNKNOWN"),
+    ("no stable id", _Response(201, {"content": "x", "issue_id": ISSUE}), 502,
+     "MULTICA_TASK_WRITE_OUTCOME_UNKNOWN"),
+    ("id not a uuid", _Response(201, {"id": "not-a-uuid", "issue_id": ISSUE}), 502,
+     "MULTICA_TASK_WRITE_OUTCOME_UNKNOWN"),
+    ("another issue's thread", _Response(201, _comment(NEW_COMMENT, issue_id=OTHER)), 502,
+     "MULTICA_TASK_WRITE_OUTCOME_UNKNOWN"),
+    ("content missing", _Response(201, {"id": NEW_COMMENT, "issue_id": ISSUE}), 502,
+     "MULTICA_TASK_WRITE_OUTCOME_UNKNOWN"),
+    ("content empty", _Response(201, _comment(NEW_COMMENT, content="")), 502,
+     "MULTICA_TASK_WRITE_OUTCOME_UNKNOWN"),
+    ("content altered", _Response(201, _comment(NEW_COMMENT, content="Looks good ")), 502,
+     "MULTICA_TASK_WRITE_OUTCOME_UNKNOWN"),
+    ("content not text", _Response(201, _comment(NEW_COMMENT, content=["Looks good"])), 502,
+     "MULTICA_TASK_WRITE_OUTCOME_UNKNOWN"),
+    ("empty body", _Response(201, None, text=""), 502, "MULTICA_TASK_WRITE_OUTCOME_UNKNOWN"),
+])
+def test_comment_write_outcomes(tmp_path, monkeypatch, label, outcome, status, code):
+    upstream = _Upstream()
+    upstream.details[ISSUE] = _issue(1)
+    client, binding = _personal(tmp_path, monkeypatch, upstream)
+    upstream.writes[("POST", f"/api/issues/{ISSUE}/comments")] = outcome
+
+    response = _post(client, binding)
+
+    assert response.status_code == status, label
+    assert _code(response) == code
+    assert response.headers["cache-control"] == "no-store"
+    assert len(_writes(upstream)) == 1  # posted once, never resent
+    assert set(response.json()) == {"detail"}
+    assert CUSTOM["token"] not in response.text and "mul-secret" not in response.text
+
+
+# ---------------------------------------------------------------------------
+# Writes and the source: before versus after the request left
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize(("label", "call"), [("status", _move), ("comment", _post)])
+def test_a_stale_binding_on_a_write_is_source_changed_without_upstream_calls(
+    tmp_path, monkeypatch, label, call,
+):
+    upstream = _Upstream()
+    upstream.details[ISSUE] = _issue(1)
+    client, binding = _personal(tmp_path, monkeypatch, upstream)
+    upstream.calls.clear()
+    wrong = [
+        {**binding, "revision": binding["revision"] + 1},  # stale revision
+        {"profile_id": _id(500), "revision": 1},            # not ours / does not exist
+    ]
+
+    for stale in wrong:
+        response = call(client, stale)
+
+        assert response.status_code == 409, label
+        assert _code(response) == "MULTICA_TASK_SOURCE_CHANGED"
+        assert response.json()["detail"]["message"] == "multica 任务来源已变更，请刷新后重试"
+    assert upstream.calls == []  # the named profile's credential is never used
+
+
+@pytest.mark.parametrize(("label", "call"), [("status", _move), ("comment", _post)])
+def test_unconfigured_writes_are_409_without_upstream_calls(tmp_path, monkeypatch, label, call):
+    upstream = _Upstream()
+    client, _, _ = _client(tmp_path, monkeypatch, upstream, defaults=False)
+    upstream.calls.clear()
+
+    response = call(client, {"profile_id": _id(500), "revision": 1})
+
+    assert response.status_code == 409, label
+    assert _code(response) == "MULTICA_TASKS_UNCONFIGURED"
+    assert upstream.calls == []
+
+
+def _two_profiles(tmp_path, monkeypatch, upstream):
+    """An editor on personal profile A, with personal profile B waiting."""
+    client, session_factory, _ = _client(tmp_path, monkeypatch, upstream, defaults=False)
+    first = _custom(client, name="A")
+    second = _create(client, name="B", workspace_id="ws-2", token="other-secret")
+    upstream.calls.clear()  # the activation checks are not part of the scenario
+    return client, session_factory, _binding(first), second
+
+
+@pytest.mark.parametrize(("label", "call"), [("status", _move), ("comment", _post)])
+def test_a_source_switch_during_the_ownership_read_is_refused_before_the_write(
+    tmp_path, monkeypatch, label, call,
+):
+    upstream = _Upstream()
+    upstream.details[ISSUE] = _issue(1)
+    client, session_factory, binding, second = _two_profiles(tmp_path, monkeypatch, upstream)
+    # The owner switches profile in another tab while the ownership read is in flight.
+    upstream.on_request = lambda: _switch_to_second_profile(session_factory, "user-1", second)
+
+    response = call(client, binding)
+
+    # Nothing had left the gateway: this is the plain pre-dispatch refusal.
+    assert response.status_code == 409, label
+    assert _code(response) == "MULTICA_TASK_SOURCE_CHANGED"
+    assert upstream.paths() == [f"/api/issues/{ISSUE}"]
+    assert _writes(upstream) == []
+    assert upstream.details[ISSUE]["status"] == "todo" and upstream.posted == []
+
+
+@pytest.mark.parametrize(("label", "call", "written"), [
+    ("status", _move, lambda upstream: upstream.details[ISSUE]["status"] == "in_progress"),
+    ("comment", _post, lambda upstream: [row["content"] for row in upstream.posted] == ["Looks good"]),
+])
+def test_a_source_switch_after_the_write_left_withholds_the_result(
+    tmp_path, monkeypatch, label, call, written,
+):
+    upstream = _Upstream()
+    upstream.details[ISSUE] = _issue(1)
+    client, session_factory, binding, second = _two_profiles(tmp_path, monkeypatch, upstream)
+    # The switch lands while the write itself is on the wire.
+    upstream.on_request = lambda: (
+        _switch_to_second_profile(session_factory, "user-1", second)
+        if upstream.calls[-1]["method"] != "GET" else None
+    )
+
+    response = call(client, binding)
+
+    assert response.status_code == 409, label
+    assert _code(response) == "MULTICA_TASK_SOURCE_CHANGED_AFTER_WRITE"
+    assert response.headers["cache-control"] == "no-store"
+    # The old space's result is never handed to the new one, and the message
+    # does not pretend the old space was left untouched.
+    assert set(response.json()) == {"detail"}
+    detail = response.json()["detail"]
+    assert detail["code"] == "MULTICA_TASK_SOURCE_CHANGED_AFTER_WRITE" and detail["message"]
+    for raw in ("Task 1", "in_progress", "issue_revision", NEW_COMMENT, "Looks good", "未写入"):
+        assert raw not in response.text
+    # It really was written to the space the owner acted on, exactly once.
+    assert written(upstream)
+    assert len(_writes(upstream)) == 1
+    assert upstream.calls[-1]["auth"] == f"Bearer {CUSTOM['token']}"
+
+
+def test_a_source_switch_outranks_the_write_outcome_itself(tmp_path, monkeypatch):
+    upstream = _Upstream()
+    upstream.details[ISSUE] = _issue(1)
+    client, session_factory, binding, second = _two_profiles(tmp_path, monkeypatch, upstream)
+    upstream.writes[("PUT", f"/api/issues/{ISSUE}")] = _Response(
+        409, {"error": "resource changed since it was loaded", "code": "revision_conflict"},
+    )
+    upstream.on_request = lambda: (
+        _switch_to_second_profile(session_factory, "user-1", second)
+        if upstream.calls[-1]["method"] != "GET" else None
+    )
+
+    response = _move(client, binding)
+
+    # After dispatch the source always decides first, whatever upstream answered.
+    assert _code(response) == "MULTICA_TASK_SOURCE_CHANGED_AFTER_WRITE"
+
+
+@pytest.mark.parametrize(("label", "call"), [("status", _move), ("comment", _post)])
+def test_a_source_disabled_after_the_write_left_is_reported_the_same_way(
+    tmp_path, monkeypatch, label, call,
+):
+    upstream = _Upstream()
+    upstream.details[ISSUE] = _issue(1)
+    client, session_factory, binding, _ = _two_profiles(tmp_path, monkeypatch, upstream)
+
+    def disable_in_another_tab():
+        if upstream.calls[-1]["method"] != "GET":
+            with session_factory() as other:
+                multica_service.update_profile(
+                    other, "user-1", binding["profile_id"], MulticaProfileUpdate(enabled=False),
+                )
+
+    upstream.on_request = disable_in_another_tab
+
+    response = call(client, binding)
+
+    assert response.status_code == 409, label
+    assert _code(response) == "MULTICA_TASK_SOURCE_CHANGED_AFTER_WRITE"
+    assert set(response.json()) == {"detail"}
+
+
+# ---------------------------------------------------------------------------
+# Writes: rate limit, AutoLoop, transactions, persistence
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize(("label", "call"), [("status", _move), ("comment", _post)])
+def test_a_rate_limited_ownership_read_stops_before_the_write(tmp_path, monkeypatch, label, call):
+    upstream = _Upstream()
+    upstream.details[ISSUE] = _Response(429, {"error": "rate limited"})
+    client, binding = _personal(tmp_path, monkeypatch, upstream)
+
+    response = call(client, binding)
+
+    assert response.status_code == 429, label
+    assert _code(response) == "MULTICA_TASK_RATE_LIMIT"
+    assert _writes(upstream) == []
+
+
+@pytest.mark.parametrize(("verb", "call", "method", "path"), [
+    ("status", _move, "PUT", f"/api/issues/{ISSUE}"),
+    ("comment", _post, "POST", f"/api/issues/{ISSUE}/comments"),
+])
+@pytest.mark.parametrize(("label", "outcome"), [
+    ("rate limited", _Response(429, {"error": "rate limited"})),
+    ("daily cap", _Response(403, {"error": "DAILY_LIMIT_EXCEEDED"})),
+])
+def test_a_rate_limited_write_is_reported_once_and_never_stops_autoloop(
+    tmp_path, monkeypatch, verb, call, method, path, label, outcome,
+):
+    upstream = _Upstream()
+    upstream.details[ISSUE] = _issue(1)
+    client, binding = _personal(tmp_path, monkeypatch, upstream)
+    upstream.writes[(method, path)] = outcome
+    provider._daily_limit.clear()
+
+    response = call(client, binding)
+
+    assert response.status_code == 429, (verb, label)
+    assert _code(response) == "MULTICA_TASK_RATE_LIMIT"
+    assert len(_writes(upstream)) == 1
+    # The owner's write reports the cap; it must not stop formal AutoLoop work.
+    assert provider.daily_limit_reached() is False
+
+
+@pytest.mark.parametrize(("label", "call", "method"), [
+    ("status", _move, "PUT"), ("comment", _post, "POST"),
+])
+def test_the_daily_cap_scope_covers_the_write_and_is_restored(tmp_path, monkeypatch, label, call, method):
+    upstream = _Upstream()
+    upstream.details[ISSUE] = _issue(1)
+    client, binding = _personal(tmp_path, monkeypatch, upstream)
+    scopes: list[tuple[str, bool]] = []
+    upstream.on_request = lambda: scopes.append(
+        (upstream.calls[-1]["method"], provider._daily_limit_stop.get()))
+    provider._daily_limit.clear()
+
+    assert call(client, binding).status_code in (200, 201), label
+
+    assert scopes == [("GET", False), (method, False)]
+    assert provider._daily_limit_stop.get() is True  # and restored afterwards
+    assert provider.daily_limit_reached() is False
+
+
+def test_no_db_transaction_is_open_during_any_upstream_call_of_a_write(tmp_path, monkeypatch):
+    upstream = _Upstream()
+    upstream.details[ISSUE] = _issue(1)
+    client, binding = _personal(tmp_path, monkeypatch, upstream)
+    upstream.calls.clear()
+    upstream.in_transaction.clear()
+
+    assert _move(client, binding).status_code == 200
+    assert _post(client, binding).status_code == 201
+
+    # 2 + 2 calls; the source rechecks before and after each write commit first.
+    assert len(upstream.calls) == 4
+    assert upstream.in_transaction == [False] * 4
+
+
+def test_writes_never_touch_multica_tables(tmp_path, monkeypatch):
+    upstream = _Upstream()
+    upstream.details[ISSUE] = _issue(1)
+    client, _, engine = _client(tmp_path, monkeypatch, upstream, defaults=False)
+    binding = _binding(_custom(client))
+    before = _snapshot(engine)
+
+    assert _move(client, binding).status_code == 200
+    assert _post(client, binding).status_code == 201
+    stale = _move(client, {**binding, "revision": binding["revision"] + 1})
+
+    assert _code(stale) == "MULTICA_TASK_SOURCE_CHANGED"
+    assert _snapshot(engine) == before  # a write changes Multica, never local rows

@@ -4,12 +4,11 @@
 menu_guard("super_assistant") 统一声明。多 profile 端点与旧四端点并存：
 旧 /multica/config|test|workspaces 契约不变（统一读写生效 profile），
 /multica/profiles* 为显式多 profile 管理面。路由层只做错误
-码翻译，全部业务/事务归 multica_service；/multica/tasks* 任务中心只读
-端点同样只做错误码翻译，业务归 multica_tasks。
+码翻译，全部业务/事务归 multica_service；/multica/tasks* 任务中心端点
+（读与仅有的两种写入）同样只做错误码翻译，业务归 multica_tasks。
 """
 from __future__ import annotations
 
-from typing import Literal
 from uuid import UUID
 
 from fastapi import APIRouter, Depends, HTTPException, Query, Response
@@ -27,10 +26,15 @@ from app.super_assistant.schemas import (
     MulticaProfileTestRequest,
     MulticaProfileUpdate,
     MulticaProfilesOut,
+    MulticaTaskCardOut,
+    MulticaTaskCommentCreate,
+    MulticaTaskCommentOut,
     MulticaTaskCommentsOut,
     MulticaTaskDetailOut,
     MulticaTaskErrorOut,
+    MulticaTaskLane,
     MulticaTaskPageOut,
+    MulticaTaskStatusUpdate,
     MulticaTestOut,
     MulticaTestRequest,
     MulticaWorkspacesOut,
@@ -201,8 +205,10 @@ def list_multica_profile_workspaces(
 
 
 # ---------------------------------------------------------------------------
-# 任务中心只读端点：profile_id / revision 在全部三个端点必填，且只做等值
-# 校验（不参与选择来源）。成功与错误响应都带 Cache-Control: no-store。
+# 任务中心端点：profile_id / revision 在全部端点必填，且只做等值校验
+# （不参与选择来源）。成功与错误响应都带 Cache-Control: no-store。
+# 读取保持原样；写入只有跨列改状态与新增评论两条，权限、来源、归属与
+# 版本的把关全部在 multica_tasks，这里只翻译错误码。
 # ---------------------------------------------------------------------------
 
 _MULTICA_TASK_HEADERS = {"Cache-Control": "no-store"}
@@ -215,6 +221,23 @@ _TASK_ERROR_RESPONSES = {
           "description": "MULTICA_TASK_SOURCE_CHANGED：来源已变更；MULTICA_TASKS_UNCONFIGURED：未启用配置"},
     429: {"model": MulticaTaskErrorOut, "description": "MULTICA_TASK_RATE_LIMIT：限流或已达每日限额"},
     502: {"model": MulticaTaskErrorOut, "description": "MULTICA_TASK_UPSTREAM_ERROR：multica 上游失败"},
+}
+# 写入端点的错误码是读取错误码的增量：读取侧各码含义不变，另加写入侧
+# 五个码。请求体/查询参数不合法仍是 FastAPI 默认的 422。
+_TASK_WRITE_ERROR_RESPONSES = {
+    403: {"model": MulticaTaskErrorOut,
+          "description": "MULTICA_TASK_WRITE_FORBIDDEN：仅平台管理员/编辑者且使用本人个人配置可写，平台默认共享"
+                         "来源对所有人只读；亦用于 multica 上游 403"},
+    404: {"model": MulticaTaskErrorOut,
+          "description": "MULTICA_TASK_NOT_FOUND：任务不存在、不属于当前工作区，或已被删除"},
+    409: {"model": MulticaTaskErrorOut,
+          "description": "MULTICA_TASK_SOURCE_CHANGED：请求发出前来源已变更（未写入）；MULTICA_TASKS_UNCONFIGURED："
+                         "未启用配置；MULTICA_TASK_ISSUE_CONFLICT：任务版本冲突；MULTICA_TASK_WRITE_REJECTED："
+                         "明确拒绝，未写入；MULTICA_TASK_SOURCE_CHANGED_AFTER_WRITE：请求已发出后来源变更，结果不返回"},
+    429: {"model": MulticaTaskErrorOut, "description": "MULTICA_TASK_RATE_LIMIT：限流或已达每日限额"},
+    502: {"model": MulticaTaskErrorOut,
+          "description": "MULTICA_TASK_UPSTREAM_ERROR：写前读取失败；MULTICA_TASK_WRITE_OUTCOME_UNKNOWN：请求已发出"
+                         "但结果无法确认，请先在 multica 核对，勿直接重发"},
 }
 
 
@@ -249,7 +272,7 @@ def list_multica_tasks(
     response: Response,
     profile_id: str = Query(min_length=1, max_length=64),
     revision: int = Query(ge=1),
-    status: Literal["backlog", "todo", "in_progress", "in_review", "blocked", "done"] | None = Query(None),
+    status: MulticaTaskLane | None = Query(None),
     offset: int = Query(0, ge=0),
     limit: int = Query(multica_tasks.DEFAULT_PAGE_LIMIT, ge=1, le=multica_tasks.MAX_PAGE_LIMIT),
     db: Session = Depends(get_db),
@@ -314,6 +337,69 @@ def list_multica_task_comments(
             db, current_user.id, issue_id,
             profile_id=profile_id, revision=revision,
             before=before, before_id=before_id, is_admin=current_user.role == "admin",
+        )
+    except multica_tasks.MulticaTaskError as exc:
+        raise _task_http_error(exc) from exc
+
+
+@router.patch(
+    "/multica/tasks/{issue_id}/status",
+    response_model=MulticaTaskCardOut,
+    responses={code: _TASK_WRITE_ERROR_RESPONSES[code] for code in (403, 404, 409, 429, 502)},
+)
+def update_multica_task_status(
+    response: Response,
+    issue_id: UUID,
+    body: MulticaTaskStatusUpdate,
+    profile_id: str = Query(min_length=1, max_length=64),
+    revision: int = Query(ge=1),
+    db: Session = Depends(get_db),
+    current_user: User = Depends(get_current_user),
+) -> MulticaTaskCardOut:
+    """任务中心：把任务移到另一列（按任务版本做并发保护；不重排、不改指派）。
+
+    要求「超级助手」菜单权限、平台角色为管理员或编辑者、且正在使用本人的
+    个人 multica 配置；平台默认共享配置只读。成功返回移动后的任务卡片。
+    """
+    response.headers["Cache-Control"] = "no-store"
+    try:
+        return multica_tasks.update_task_status(
+            db, current_user.id, issue_id,
+            profile_id=profile_id, revision=revision,
+            status=body.status, expected_revision=body.expected_revision,
+            role=current_user.role,
+        )
+    except multica_tasks.MulticaTaskError as exc:
+        raise _task_http_error(exc) from exc
+
+
+@router.post(
+    "/multica/tasks/{issue_id}/comments",
+    response_model=MulticaTaskCommentOut,
+    status_code=201,
+    responses={code: _TASK_WRITE_ERROR_RESPONSES[code] for code in (403, 404, 409, 429, 502)},
+)
+def create_multica_task_comment(
+    response: Response,
+    issue_id: UUID,
+    body: MulticaTaskCommentCreate,
+    profile_id: str = Query(min_length=1, max_length=64),
+    revision: int = Query(ge=1),
+    db: Session = Depends(get_db),
+    current_user: User = Depends(get_current_user),
+) -> MulticaTaskCommentOut:
+    """任务中心：在任务下新增一条评论（由 multica 按实际凭据署名）。
+
+    权限与来源要求同改状态。只提交文本，不带附件、作者或运行指令；普通
+    评论也可能触发 multica 原生通知或智能体规则。成功返回新建的评论，其中
+    author_name 为 null，显示名由随后的评论读取解析。
+    """
+    response.headers["Cache-Control"] = "no-store"
+    try:
+        return multica_tasks.create_task_comment(
+            db, current_user.id, issue_id,
+            profile_id=profile_id, revision=revision, content=body.content,
+            role=current_user.role,
         )
     except multica_tasks.MulticaTaskError as exc:
         raise _task_http_error(exc) from exc

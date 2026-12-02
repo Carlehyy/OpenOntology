@@ -27,12 +27,20 @@ class MulticaClientError(RuntimeError):
 
 
 class MulticaRequestError(MulticaClientError):
-    """A transport/server error with explicit effect certainty, never a retry hint."""
+    """A transport/server error with explicit effect certainty, never a retry hint.
 
-    def __init__(self, message: str, *, outcome: str, status_code: int | None = None):
+    ``code`` is the short machine code upstream attached to a rejection (for
+    example ``revision_conflict``), or None. It is never free text: the body's
+    sentence stays out of the exception.
+    """
+
+    def __init__(
+        self, message: str, *, outcome: str, status_code: int | None = None, code: str | None = None,
+    ):
         super().__init__(message)
         self.outcome = outcome
         self.status_code = status_code
+        self.code = code
 
 
 @dataclass(frozen=True)
@@ -131,6 +139,24 @@ def _error_brief(response: httpx.Response) -> str:
     return (response.text or "").strip()[:160]
 
 
+_ERROR_CODE = re.compile(r"[a-z0-9_]{1,64}")
+
+
+def _error_code(response: httpx.Response) -> str | None:
+    """The machine code of an upstream rejection, never its free text.
+
+    The pinned handlers attach ``code`` beside ``error`` for the rejections a
+    client must tell apart (``revision_conflict`` and the like). Anything that
+    is not a short snake_case word is treated as absent.
+    """
+    try:
+        payload = response.json()
+    except ValueError:
+        return None
+    code = payload.get("code") if isinstance(payload, dict) else None
+    return code if isinstance(code, str) and _ERROR_CODE.fullmatch(code) else None
+
+
 def _call(
     method: str,
     base_url: str,
@@ -173,6 +199,7 @@ def _call(
             f"multica 请求失败：HTTP {response.status_code}",
             outcome="unknown" if writing and response.status_code >= 500 else "failed",
             status_code=response.status_code,
+            code=_error_code(response),
         )
     try:
         data = response.json()
@@ -721,6 +748,34 @@ def list_recent_comments(
         headers.get("x-multica-next-before"), headers.get("x-multica-next-before-id"), token=token,
     )
     return MulticaCommentPage(_object_rows(data, None), next_before, next_before_id, truncated)
+
+
+# Task center write path (pinned upstream cb19081): the narrow status move
+
+
+def update_issue_status(
+    base_url: str,
+    token: str,
+    workspace_id: str,
+    issue_id: str,
+    *,
+    status: str,
+    expected_revision: int,
+) -> dict[str, Any]:
+    """Move one Issue to ``status`` only while it is still at ``expected_revision``.
+
+    The pinned contract is ``PUT /api/issues/{id}`` with exactly ``status`` and
+    ``expected_revision``: no position, no neighbour, no assignee, no run or
+    handoff flag. Upstream checks the precondition before writing anything and
+    answers a mismatch with 409 ``code=revision_conflict``; on success it
+    returns the updated IssueResponse. The caller proves that body; ``{}``
+    here only means "no usable body".
+    """
+    data = _call(
+        "PUT", base_url, token, _issue_path(str(issue_id)), workspace_id=workspace_id,
+        payload={"status": status, "expected_revision": expected_revision},
+    )
+    return data if isinstance(data, dict) else {}
 
 
 # Optional name enrichment. Every read below takes a short ``timeout`` so a

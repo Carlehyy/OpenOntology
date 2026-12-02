@@ -21,6 +21,9 @@ export interface ConfirmDialogProps {
   cancelText?: string
   variant?: 'danger' | 'warning' | 'default'
   loading?: boolean
+  confirmDisabled?: boolean
+  dismissible?: boolean
+  children?: React.ReactNode
   layer?: DialogLayer
   onCloseAutoFocus?: (event: Event) => void
 }
@@ -35,6 +38,9 @@ export function ConfirmDialog({
   cancelText = '取消',
   variant = 'default',
   loading,
+  confirmDisabled,
+  dismissible = true,
+  children,
   layer = 'base',
   onCloseAutoFocus,
 }: ConfirmDialogProps) {
@@ -42,7 +48,7 @@ export function ConfirmDialog({
   const warning = variant === 'warning'
   return (
     <Dialog open={open} onOpenChange={next => { if (!next) onClose() }}>
-      <DialogContent layer={layer} onCloseAutoFocus={onCloseAutoFocus} className="w-[min(92vw,26rem)]">
+      <DialogContent layer={layer} dismissible={dismissible} onCloseAutoFocus={onCloseAutoFocus} className="w-[min(92vw,26rem)]">
         <DialogHeader
           icon={danger || warning ? <AlertTriangle size={18} /> : <Info size={18} />}
           iconClassName={cn(
@@ -66,9 +72,10 @@ export function ConfirmDialog({
             <div>{description}</div>
           </DialogDescription>
         )}
+        {children}
         <DialogFooter>
           <Button variant="outline" onClick={onClose} disabled={loading}>{cancelText}</Button>
-          <Button variant={danger ? 'danger' : 'default'} onClick={onConfirm} loading={loading}>{confirmText}</Button>
+          <Button variant={danger ? 'danger' : 'default'} onClick={onConfirm} loading={loading} disabled={confirmDisabled}>{confirmText}</Button>
         </DialogFooter>
       </DialogContent>
     </Dialog>

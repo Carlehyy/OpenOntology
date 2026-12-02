@@ -115,7 +115,7 @@ viz 色组，统一走 `--color-code-accent`，见上文工具面板条款。）
 | 层 | 来源 | 说明 |
 |---|---|---|
 | 基础件 | `components/ui/*`（shadcn 语义约定） | Button/Card/Badge/Input/Dialog/Select/Command/Sidebar/Tooltip 原语等，样式全部走 token |
-| 交互与复合控件 | ReUI（[reui.io](https://reui.io)，shadcn 注册表扩展，copy-and-own） | **默认来源**：筛选、表单、日期、看板、甘特、步骤条等交互/复合控件一律先用 ReUI；场景→组件映射查 `frontend/src/components/component-catalog.ts`，拷贝后按 4.2 规则换肤 |
+| 交互与复合控件 | ReUI（[reui.io](https://reui.io)，shadcn 注册表扩展，copy-and-own） | **默认来源**：筛选、表单、日期、看板、甘特、步骤条等交互/复合控件一律先用 ReUI；已入库：看板 `ui/kanban`（裁剪为手柄拖动 + 列落点 + `onMove`，依赖仅 `@dnd-kit/core`）。场景→组件映射查 `frontend/src/components/component-catalog.ts`，拷贝后按 4.2 规则换肤 |
 | 复杂件 | antd 6 | 表格/树/穿梭等重组件，经 ConfigProvider token 对齐平台色 |
 | 动效例外层 | beUI 存量（`components/motion-ui/`、`components/availability-scheduler/`，上游 starc007/ui-components @ afba7fa055dd） | 仅限 ReUI 无平替的动效能力（morph 弹窗、弹簧手势、AnimatedNumber 等）；**只维护现存消费方，新代码禁用**，由 `npm run check:component-convergence` 强制；预览路由 `/design/components` |
 | 表格块参考 | Tremor Blocks | 只参考布局结构，配色按 4.2 映射 |
@@ -124,6 +124,10 @@ viz 色组，统一走 `--color-code-accent`，见上文工具面板条款。）
 [`frontend/src/components/component-catalog.ts`](./frontend/src/components/component-catalog.ts)；
 组件清单、引入流程与存量页面渐进采用策略见
 [`frontend/src/components/README.md`](./frontend/src/components/README.md)。
+ReUI 组件按该引入流程入库：上游一个文件常含多种模式，只拷贝场景用得到的部分，
+用不到的能力连同其专属依赖一并去掉，保留下来的代码带齐依赖闭包、npm 依赖写
+精确版本；文件头固定来源 URL、对应上游提交、拷贝日期与许可证，并写明去掉了
+什么（先例：`ui/kanban.tsx`）。
 
 ### 4.2 外部样例拷贝规则（治理条款）
 

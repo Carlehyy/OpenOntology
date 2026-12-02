@@ -1,4 +1,4 @@
-/** Multica 任务中心（只读、当前生效 profile）的纯逻辑边界：无 DOM、无请求。
+/** Multica 任务中心（当前生效 profile）的纯逻辑边界：无 DOM、无请求。
  *  MulticaTasksDialog / MulticaTaskBoard / MulticaTaskDetail 与单测共用。
  *  API 契约见 superAssistantApi.multicaTasks / multicaTask / multicaTaskComments。
  *  值导入统一写 .ts 扩展名：Node 单测直接加载本模块，无扩展的相对导入无法解析
@@ -30,6 +30,16 @@ export const TASK_STATUS_LABEL: Record<MulticaTaskStatus, string> = {
 
 /** 每页条数（后端默认值；上限 100 由 API 层钳制） */
 export const TASK_PAGE_SIZE = 25
+export const TASK_COMMENT_MAX_LENGTH = 4000
+
+export function isMulticaTaskStatus(value: string): value is MulticaTaskStatus {
+  return TASK_STATUSES.some(status => status === value)
+}
+
+export function taskIssueRevision(task: Pick<MulticaTaskCard, 'issue_revision'>): number | null {
+  const value = task.issue_revision
+  return typeof value === 'number' && Number.isSafeInteger(value) && value >= 1 ? value : null
+}
 
 /** React Query 键根：任务中心的全部查询都挂在它下面，关闭/切账号/能力拓展保存后
  *  按根取消并移除——旧 profile 或旧账号的任务不得经缓存复活。 */
@@ -312,6 +322,55 @@ export function taskFailure(error: unknown): MulticaTaskProblem {
   return problem('unknown')
 }
 
+// ---------- 写入反馈：未明确知道结果时，不能把错误当成未写入 ----------
+
+const WRITE_FAILURE_TEXT = {
+  'issue-conflict': '任务已在 Multica 中更新。本次未更改状态，请核对最新任务后再操作。',
+  'source-changed': '生效的 Multica 配置已变化，本次没有写入。',
+  'source-changed-after-write': '请求发出后 Multica 配置已变化。请到原工作区核对结果，避免重复提交。',
+  'preflight-failed': '未能在 Multica 核实任务，本次没有写入。请稍后再试。',
+  forbidden: '当前角色或 Multica 凭据没有此次写入的权限。',
+  'not-found': '任务不存在，或当前配置无权访问。',
+  'rate-limited': '请求已被限流，本次没有写入。请稍后再试。',
+  rejected: '此次操作未被接受，本次没有写入。',
+  unknown: '无法确认 Multica 是否已保存。请先核对实际结果，避免重复提交。',
+} as const
+
+type TaskWriteFailureKind = keyof typeof WRITE_FAILURE_TEXT
+
+const WRITE_FAILURE_BY_CODE: Readonly<Record<string, TaskWriteFailureKind>> = {
+  MULTICA_TASK_ISSUE_CONFLICT: 'issue-conflict',
+  MULTICA_TASK_SOURCE_CHANGED: 'source-changed',
+  MULTICA_TASK_SOURCE_CHANGED_AFTER_WRITE: 'source-changed-after-write',
+  MULTICA_TASKS_UNCONFIGURED: 'source-changed',
+  MULTICA_TASK_UPSTREAM_ERROR: 'preflight-failed',
+  MULTICA_TASK_WRITE_FORBIDDEN: 'forbidden',
+  MULTICA_TASK_WRITE_REJECTED: 'rejected',
+  MULTICA_TASK_WRITE_OUTCOME_UNKNOWN: 'unknown',
+  MULTICA_TASK_NOT_FOUND: 'not-found',
+  MULTICA_TASK_RATE_LIMIT: 'rate-limited',
+}
+
+export function taskWriteProblem(kind: TaskWriteFailureKind) {
+  return { kind, text: WRITE_FAILURE_TEXT[kind] }
+}
+
+export function taskWriteFailure(error: unknown) {
+  const code = (error as { detail?: { code?: unknown } } | undefined)?.detail?.code
+  const { status } = taskFailure(error)
+  const known = typeof code === 'string' && Object.hasOwn(WRITE_FAILURE_BY_CODE, code) ? WRITE_FAILURE_BY_CODE[code] : undefined
+  const kind: TaskWriteFailureKind = known ?? (status === 401 || status === 403 ? 'forbidden'
+    : status === 404 ? 'not-found'
+      : status === 429 ? 'rate-limited'
+        : status === 400 || status === 422 ? 'rejected' : 'unknown')
+  return taskWriteProblem(kind)
+}
+
+export function isSavedTaskComment(value: MulticaTaskComment | null | undefined): value is MulticaTaskComment {
+  return !!value && typeof value.id === 'string' && UUID_RE.test(value.id)
+    && typeof value.content === 'string' && value.content.trim().length > 0
+}
+
 // ---------- 「在 Multica 打开」 ----------
 
 /** 优先用后端下发的任务直达地址（仅接受无凭据的 http(s) 绝对地址）；没有时回退到生效
@@ -339,6 +398,16 @@ export function taskAssigneeText(card: Pick<MulticaTaskCard, 'assignee_name' | '
   const name = card.assignee_name?.trim()
   if (name) return name
   return card.assignee_id?.trim() ? '已分配' : null
+}
+
+const ASSIGNEE_TYPE_LABEL: Readonly<Record<string, string>> = { squad: '小队', agent: '智能体', member: '成员' }
+
+export function taskCardAssigneeText(card: Pick<MulticaTaskCard, 'assignee_id' | 'assignee_name' | 'assignee_type'>): string {
+  const name = card.assignee_name?.trim()
+  if (!name && !card.assignee_id?.trim()) return '未分配'
+  const type = card.assignee_type?.trim() ?? ''
+  const label = Object.hasOwn(ASSIGNEE_TYPE_LABEL, type) ? ASSIGNEE_TYPE_LABEL[type] : '负责人'
+  return `${label}：${name || '已分配，名称不可用'}`
 }
 
 /** 项目文案：有名称显示名称；归属项目但名称未能解析时如实写「名称未知的项目」；无项目返回 null */

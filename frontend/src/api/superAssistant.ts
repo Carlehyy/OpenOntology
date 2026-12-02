@@ -667,7 +667,7 @@ export interface MulticaProfilePayload {
   enabled?: boolean
 }
 
-/** 任务中心看板的六个状态列（请求与展示顺序一致）；看板只读，不提供拖拽或写入 */
+/** 任务中心看板的六个状态列（请求与展示顺序一致） */
 export type MulticaTaskStatus = 'backlog' | 'todo' | 'in_progress' | 'in_review' | 'blocked' | 'done'
 
 /** 任务卡片（GET /super-assistant/multica/tasks 的行；详情在卡片字段上扩展） */
@@ -678,6 +678,8 @@ export interface MulticaTaskCard {
   title: string
   status: string
   priority: string | null
+  /** Multica Issue 版本，用于并发校验；与配置版本 revision 无关 */
+  issue_revision?: number | null
   status_name?: string | null
   assignee_name?: string | null
   /** 已分配负责人但姓名未能解析时 assignee_name 为空而 id 非空：界面标为「已分配」，与未分配区分 */
@@ -732,7 +734,7 @@ export interface MulticaTaskCommentsPage {
   truncated: boolean
 }
 
-/** 任务中心三类只读请求共用的定位参数：按 profile 及其版本读取，配置变化后旧请求一律失效 */
+/** 任务中心请求的来源定位参数：只用于核对当前生效配置和版本，不选择写入凭据 */
 export interface MulticaTaskSource {
   profile_id: string
   revision: number
@@ -750,7 +752,12 @@ export interface MulticaTaskCommentsQuery extends MulticaTaskSource {
   before_id?: string | null
 }
 
-/** 任务中心读取的超时：请求经后端转发上游，axios 默认无超时会让列/详情永久转圈 */
+export interface MulticaTaskStatusUpdate {
+  status: MulticaTaskStatus
+  expected_revision: number
+}
+
+/** 任务中心请求经后端转发上游；超时写入按结果未知处理，不自动重试。 */
 const MULTICA_TASK_TIMEOUT_MS = 30_000
 
 /** Hindsight 长期记忆（用户级，跨全部 SA 会话共享；删除会话不影响记忆）。
@@ -1154,7 +1161,7 @@ export const superAssistantApi = {
   multicaProfileWorkspaces: (id: string) =>
     apiClientV2.get<MulticaWorkspacesResult>(`/super-assistant/multica/profiles/${id}/workspaces`),
 
-  // ---- 任务中心（只读；后端按 profile_id + revision 定位数据源并做权限/配置校验）----
+  // ---- 任务中心（后端按当前生效配置和版本做来源与权限校验）----
   /** 某状态列的一页；limit 默认 25、上限 100。结构化错误（detail.code）：
    *  409 MULTICA_TASK_SOURCE_CHANGED / MULTICA_TASKS_UNCONFIGURED、403 MULTICA_TASKS_FORBIDDEN、
    *  429 MULTICA_TASK_RATE_LIMIT、502 MULTICA_TASK_UPSTREAM_ERROR */
@@ -1186,6 +1193,17 @@ export const superAssistantApi = {
         ...(query.before ? { before: query.before, before_id: query.before_id ?? null } : {}),
       },
       signal: config?.signal,
+      timeout: MULTICA_TASK_TIMEOUT_MS,
+    }),
+  /** 版本来自用户所见的卡片；不发送排序位置、相邻卡片或运行参数。 */
+  updateMulticaTaskStatus: (issueId: string, source: MulticaTaskSource, body: MulticaTaskStatusUpdate) =>
+    apiClientV2.patch<MulticaTaskCard>(`/super-assistant/multica/tasks/${encodeURIComponent(issueId)}/status`, body, {
+      params: source,
+      timeout: MULTICA_TASK_TIMEOUT_MS,
+    }),
+  createMulticaTaskComment: (issueId: string, source: MulticaTaskSource, content: string) =>
+    apiClientV2.post<MulticaTaskComment>(`/super-assistant/multica/tasks/${encodeURIComponent(issueId)}/comments`, { content }, {
+      params: source,
       timeout: MULTICA_TASK_TIMEOUT_MS,
     }),
 

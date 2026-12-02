@@ -79,10 +79,16 @@ export const COMPONENT_CATALOG: ComponentCatalogEntry[] = [
     note: '大型数据网格可评估 reUI DataGrid（available），引入前需在 PR 说明与 antd 的边界。',
   },
   {
-    scenario: '日期/日程、看板、甘特、步骤条、文件上传等复合控件',
-    component: 'reUI 自研件（Calendar / Kanban / Gantt / Stepper / File Upload）',
+    scenario: '看板（需要跨列移动或写入的交互式看板）',
+    component: "Kanban 系列（@/components/ui/kanban）",
+    status: 'vendored',
+    note: 'ReUI Kanban 裁剪版（拷贝源 reui.io/r/kanban.json，对应 keenthemes/reui 提交 3b67464bcad3c29fbdb12437afb70153384eee19，MIT，2026-12-02 拷贝）：只保留「手柄拖动 + 列落点 + onMove」，不含同列重排与列排序，依赖仅 @dnd-kit/core 6.3.1（精确锁定）。组件从不改写数据，落点由消费方确认后提交；键盘/触屏移动由消费方的手柄点击承担（不装 KeyboardSensor）。只读、按状态分列且各列独立服务端分页的状态展示（无 DnD）仍不引入，直接用 ui/Button、ui/Badge 与语义令牌网格实现。首个消费方：超级助手任务中心（跨列改状态）。',
+  },
+  {
+    scenario: '日期/日程、甘特、步骤条、文件上传等复合控件',
+    component: 'reUI 自研件（Calendar / Gantt / Stepper / File Upload）',
     status: 'available',
-    note: 'reui.io 拷贝源码，按 DESIGN.md §4.2 换肤（hex → 平台 token）。Kanban 仅用于需要拖拽或写入的交互式看板；只读、按状态分列且各列独立服务端分页的状态展示（无 DnD）不引入 reUI Kanban，直接用 ui/Button、ui/Badge 与语义令牌网格实现，不新增依赖（首个消费方：超级助手任务中心）。',
+    note: 'reui.io 拷贝源码，按 DESIGN.md §4.2 换肤（hex → 平台 token）。',
   },
   {
     scenario: '数字滚动、弹簧手势、morph 过渡等动效原语',
