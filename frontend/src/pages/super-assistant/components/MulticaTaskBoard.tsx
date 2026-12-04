@@ -17,7 +17,9 @@ import {
   SCOPE_TASK_FAILURES, TASK_FAILURE_TEXT, TASK_PAGE_SIZE, TASK_STATUSES, TASK_STATUS_LABEL, taskFailureText,
   isMulticaTaskStatus, isTaskOverdue, mergeTaskPages, multicaTasksQueryKey, nextTaskPageParam, taskCardAssigneeText, taskDateOnly,
   taskFailure, taskIssueRevision, taskPriorityLabel, taskPriorityTone, taskProjectText, type MulticaTaskProblem,
+  taskStatusLabel, type TaskExecutionState,
 } from '../multicaTaskModel'
+import MulticaTaskExecutionBadge from './MulticaTaskExecutionBadge'
 import MulticaTaskProblemAlert, { TASK_TOUCH_BUTTON } from './MulticaTaskProblemAlert'
 
 /** 卡片的移动能力：hidden 不渲染手柄（只读看板与原先一致）；其余渲染手柄，仅 ready 可用 */
@@ -40,6 +42,7 @@ interface TaskColumnProps {
   profile: MulticaProfile
   status: MulticaTaskStatus
   now: Date
+  executionState: (issueId: string) => TaskExecutionState
   moveState: (card: MulticaTaskCard) => MoveState
   onOpenTask: (card: MulticaTaskCard, opener: HTMLButtonElement) => void
   onRequestMove: (card: MulticaTaskCard, target: MulticaTaskStatus | null, trigger: HTMLElement | null) => void
@@ -49,7 +52,7 @@ interface TaskColumnProps {
 
 /** 单个状态列：独立分页、独立计数、独立失败重试；按 id 与 revision 取数，配置变化即换键重取。
  *  列同时是拖放落点（空列、加载中、失败的列同样可落） */
-function TaskColumn({ ownerId, profile, status, now, moveState, onOpenTask, onRequestMove, onScopeProblem }: TaskColumnProps) {
+function TaskColumn({ ownerId, profile, status, now, executionState, moveState, onOpenTask, onRequestMove, onScopeProblem }: TaskColumnProps) {
   const headingId = useId()
   const query = useInfiniteQuery({
     queryKey: multicaTasksQueryKey(ownerId, 'tasks', profile.id, profile.revision, status),
@@ -92,7 +95,7 @@ function TaskColumn({ ownerId, profile, status, now, moveState, onOpenTask, onRe
       const move = moveState(card)
       return (
         <KanbanItem key={card.id} value={`${status}:${card.id}`} className="mb-2" disabled={move !== 'ready'} data={{ card }}>
-          <TaskCard card={card} now={now} move={move} onOpen={onOpenTask} onRequestMove={onRequestMove} />
+          <TaskCard card={card} now={now} execution={executionState(card.id)} move={move} onOpen={onOpenTask} onRequestMove={onRequestMove} />
         </KanbanItem>
       )
     })
@@ -179,7 +182,7 @@ function AssigneeIcon({ type }: { type?: string | null }) {
   return <Icon size={11} className="shrink-0" aria-hidden="true" />
 }
 
-function TaskCardBody({ card, now }: { card: MulticaTaskCard; now: Date }) {
+function TaskCardBody({ card, now, execution }: { card: MulticaTaskCard; now: Date; execution: TaskExecutionState }) {
   const priority = taskPriorityLabel(card.priority)
   const dueRaw = card.due_date?.trim() ?? ''
   const due = (taskDateOnly(dueRaw) || formatDate(dueRaw, { fallback: '' })) || null
@@ -194,6 +197,10 @@ function TaskCardBody({ card, now }: { card: MulticaTaskCard; now: Date }) {
         <span className="block truncate font-mono text-[11px] leading-4 text-muted-foreground">{card.identifier}</span>
       )}
       <span className="mt-0.5 line-clamp-3 break-words text-sm font-medium leading-5 text-foreground">{taskTitle(card)}</span>
+      <span className="mt-2 flex flex-wrap items-center gap-1.5">
+        <Badge variant="secondary" className="max-w-full break-words px-1.5 py-0 text-[11px] leading-5">{taskStatusLabel(card)}</Badge>
+        <MulticaTaskExecutionBadge state={execution} />
+      </span>
       <span className="mt-2 flex flex-wrap items-center gap-x-2 gap-y-1 text-[11px] leading-4 text-muted-foreground">
         {priority && (
           <Badge variant={taskPriorityTone(card.priority)} className="px-1.5 py-0 text-[10px] leading-4">
@@ -224,13 +231,14 @@ function TaskCardBody({ card, now }: { card: MulticaTaskCard; now: Date }) {
 interface TaskCardProps {
   card: MulticaTaskCard
   now: Date
+  execution: TaskExecutionState
   move: MoveState
   onOpen: (card: MulticaTaskCard, opener: HTMLButtonElement) => void
   onRequestMove: (card: MulticaTaskCard, target: MulticaTaskStatus | null, trigger: HTMLElement | null) => void
 }
 
 /** 卡片 = 打开详情的按钮 + 移动手柄两个平级控件（不嵌套交互元素）；卡片外观由外层容器承担 */
-function TaskCard({ card, now, move, onOpen, onRequestMove }: TaskCardProps) {
+function TaskCard({ card, now, execution, move, onOpen, onRequestMove }: TaskCardProps) {
   const blocked = move === 'ready' || move === 'hidden' ? null : MOVE_BLOCKED_TEXT[move]
   return (
     <div className="flex items-start rounded-lg border border-border bg-card transition-colors hover:border-[var(--color-border-hover)]">
@@ -240,7 +248,7 @@ function TaskCard({ card, now, move, onOpen, onRequestMove }: TaskCardProps) {
         onClick={event => onOpen(card, event.currentTarget)}
         className="min-w-0 flex-1 rounded-lg p-2.5 text-left transition-colors hover:bg-[var(--color-bg-hover)] focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring"
       >
-        <TaskCardBody card={card} now={now} />
+        <TaskCardBody card={card} now={now} execution={execution} />
       </button>
       {move !== 'hidden' && (
         <KanbanItemHandle
@@ -266,14 +274,14 @@ function TaskCard({ card, now, move, onOpen, onRequestMove }: TaskCardProps) {
 }
 
 /** 拖动预览：与卡片同宽同排版，不含任何可交互元素（外层已对辅助技术隐藏） */
-function TaskCardPreview({ card, now, width }: { card: MulticaTaskCard; now: Date; width: number | null }) {
+function TaskCardPreview({ card, now, width, execution }: { card: MulticaTaskCard; now: Date; width: number | null; execution: TaskExecutionState }) {
   return (
     <div
       className="flex items-start rounded-lg border border-border bg-card [box-shadow:var(--shadow-md)]"
       style={width !== null ? { width } : undefined}
     >
       <div className="min-w-0 flex-1 p-2.5">
-        <TaskCardBody card={card} now={now} />
+        <TaskCardBody card={card} now={now} execution={execution} />
       </div>
       <span aria-hidden="true" className={cn(GRIP_SIZE, 'mt-1 mr-1 shrink-0')} />
     </div>
@@ -359,8 +367,9 @@ interface MulticaTaskBoardProps {
   ownerId: string
   profile: MulticaProfile
   viewerIsAdmin: boolean
-  /** 看板顶部的持久提示（如深链过期说明） */
-  notice?: ReactNode
+  executionState: (issueId: string) => TaskExecutionState
+  /** 让任务中心先处理拖拽的 Esc，而不是退出全屏。 */
+  onDraggingChange: (dragging: boolean) => void
   /** 能否移动任务（菜单权限、平台角色与本人生效配置由父级判定）；false 时不渲染手柄，看板与只读时一致 */
   canWrite: boolean
   /** 暂时禁止移动（提交中、确认框打开期间）：手柄保留但禁用，避免布局跳动 */
@@ -377,8 +386,8 @@ interface MulticaTaskBoardProps {
 /** 六列看板：每列独立纵向滚动，窄屏整体横向滚动。有写权限时经手柄拖到其他列，或点手柄从
  *  「移至」选择目标；落点只认列（空列同样可落），同列落点与取消拖动不触发请求。 */
 export default function MulticaTaskBoard({
-  ownerId, profile, viewerIsAdmin, notice, canWrite, moveDisabled = false, onOpenTask, onRevalidateScope, onOpenIntegrations,
-  onRequestMove,
+  ownerId, profile, viewerIsAdmin, executionState, onDraggingChange, canWrite, moveDisabled = false,
+  onOpenTask, onRevalidateScope, onOpenIntegrations, onRequestMove,
 }: MulticaTaskBoardProps) {
   // 失败只对当时的 profile/版本成立：账号或配置刷新后键变化，旧数据源的报错不再显示，
   // 列直接按新键取数（不残留上一数据源的「无权限」状态面）
@@ -405,12 +414,16 @@ export default function MulticaTaskBoard({
     const snapshot = { id: String(event.active.id), card, width: event.active.rect.current.initial?.width ?? null }
     dragSnapshot.current = snapshot
     setDrag(snapshot)
-  }, [])
+    onDraggingChange(true)
+  }, [onDraggingChange])
 
   const handleDragEnd = useCallback(() => {
     dragSnapshot.current = null
     setDrag(null)
-  }, [])
+    onDraggingChange(false)
+  }, [onDraggingChange])
+
+  useEffect(() => () => onDraggingChange(false), [onDraggingChange])
 
   const handleMove = useCallback(({ event, activeId, activeContainer, overContainer }: KanbanMoveEvent) => {
     const snapshot = dragSnapshot.current
@@ -428,7 +441,6 @@ export default function MulticaTaskBoard({
       data-testid="multica-tasks-board"
       data-multica-task-dragging={drag ? 'true' : undefined}
     >
-      {notice}
       {scopeProblem ? (
         <ScopeProblemPanel
           problem={scopeProblem}
@@ -468,6 +480,7 @@ export default function MulticaTaskBoard({
                 profile={profile}
                 status={status}
                 now={now}
+                executionState={executionState}
                 moveState={moveState}
                 onOpenTask={onOpenTask}
                 onRequestMove={onRequestMove}
@@ -476,7 +489,7 @@ export default function MulticaTaskBoard({
             ))}
             <KanbanOverlay>
               {({ value }) => drag && drag.id === value
-                ? <TaskCardPreview card={drag.card} now={now} width={drag.width} />
+                ? <TaskCardPreview card={drag.card} now={now} width={drag.width} execution={executionState(drag.card.id)} />
                 : null}
             </KanbanOverlay>
           </Kanban>

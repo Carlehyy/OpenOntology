@@ -269,3 +269,68 @@ def test_task_history_rejects_missing_or_duplicate_identity(monkeypatch, payload
     _patch_request(monkeypatch, _FakeResponse(payload=payload))
     with pytest.raises(MulticaClientError, match="任务身份"):
         multica_client.list_task_runs("http://127.0.0.1:8080", "t", "ws", "MYW-9")
+
+
+def test_fetch_me_accepts_a_short_timeout_and_stays_user_scoped(monkeypatch):
+    calls: list = []
+    _patch_request(monkeypatch, _FakeResponse(payload={"id": "u1"}), calls)
+    assert multica_client.fetch_me("http://127.0.0.1:8080", "mul-token", timeout=2.5) == {"id": "u1"}
+    assert calls[0]["url"] == "http://127.0.0.1:8080/api/me"
+    assert calls[0]["timeout"] == 2.5
+    assert "X-Workspace-ID" not in calls[0]["headers"]
+
+
+def test_issue_page_sends_q_and_only_a_non_empty_ids_set(monkeypatch):
+    calls: list = []
+    _patch_request(monkeypatch, _FakeResponse(payload={"issues": [], "total": 0}), calls)
+    base = ("http://127.0.0.1:8080", "mul-token", "ws-1")
+    window = {"sort": "created_at", "direction": "desc"}
+    multica_client.list_issue_page(*base, status="todo", q="login bug", offset=50, limit=25)
+    multica_client.list_issue_page(*base, ids=[])
+    multica_client.list_issue_page(*base, ids=[_uuid(1), _uuid(2)], limit=100)
+
+    assert [call["params"] for call in calls] == [
+        {**window, "offset": "50", "limit": "25", "status": "todo", "q": "login bug"},
+        # An empty id set stays absent: upstream reads a present empty ``ids``
+        # as an empty window, never as "no restriction".
+        {**window, "offset": "0", "limit": "25"},
+        {**window, "offset": "0", "limit": "100", "ids": f"{_uuid(1)},{_uuid(2)}"},
+    ]
+
+
+def _uuid(index: int) -> str:
+    return f"00000000-0000-0000-0000-{index:012d}"
+
+
+def test_agent_task_snapshot_is_one_unpaged_workspace_read(monkeypatch):
+    calls: list = []
+    rows = [{"id": "task-1", "status": "running", "issue_id": ""}]
+    _patch_request(monkeypatch, _FakeResponse(payload=rows), calls)
+
+    assert multica_client.list_agent_task_snapshot("http://127.0.0.1:8080", "mul-token", "ws-1") == rows
+
+    assert calls[0]["url"] == "http://127.0.0.1:8080/api/agent-task-snapshot"
+    assert calls[0]["headers"]["X-Workspace-ID"] == "ws-1"
+    assert calls[0]["params"] is None  # the whole snapshot: no paging, no filter
+    assert calls[0]["follow_redirects"] is False
+
+
+@pytest.mark.parametrize("payload", [
+    {"tasks": [{"id": "task-1"}]}, {}, [{"id": "task-1"}, "row"], [[]], "rows",
+])
+def test_agent_task_snapshot_requires_a_bare_array_of_task_objects(monkeypatch, payload):
+    _patch_request(monkeypatch, _FakeResponse(payload=payload))
+    with pytest.raises(MulticaClientError, match="执行快照"):
+        multica_client.list_agent_task_snapshot("http://127.0.0.1:8080", "t", "ws-1")
+
+
+def test_agent_task_snapshot_auth_failure_is_relayed_without_retry_or_bypass(monkeypatch):
+    calls: list = []
+    _patch_request(monkeypatch, _FakeResponse(401, payload={"error": "missing authorization"}), calls)
+    with pytest.raises(MulticaClientError) as raised:
+        multica_client.list_agent_task_snapshot("http://127.0.0.1:8080", "synthetic-pat", "ws-1")
+
+    assert "401" in str(raised.value) and raised.value.outcome == "failed"
+    assert "synthetic-pat" not in str(raised.value)
+    # One request: no retry, no second credential, no redirect followed.
+    assert len(calls) == 1 and calls[0]["follow_redirects"] is False

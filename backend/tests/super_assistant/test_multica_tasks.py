@@ -389,7 +389,7 @@ def test_route_signatures_stay_stable():
     # router.py), so the architecture signature map does not cover them.
     expected = {
         "list_multica_tasks": (
-            "response", "profile_id", "revision", "status", "offset", "limit", "db", "current_user",
+            "response", "profile_id", "revision", "status", "q", "offset", "limit", "db", "current_user",
         ),
         "get_multica_task": ("response", "issue_id", "profile_id", "revision", "db", "current_user"),
         "list_multica_task_comments": (
@@ -447,6 +447,11 @@ def test_route_signatures_stay_stable():
     assert (offset["minimum"], offset["default"]) == (0, 0)
     limit = parameter(TASKS, "limit")["schema"]
     assert (limit["minimum"], limit["maximum"], limit["default"]) == (1, 100, 25)
+    # q is the forwarded native identity search: optional, bounded to what the
+    # frontend input allows, and never needed to keep the unfiltered board.
+    search = parameter(TASKS, "q")
+    assert search["required"] is False
+    assert search["schema"]["anyOf"][0] == {"type": "string", "maxLength": 200}
     for name in ("before", "before_id"):
         cursor = parameter(paths[2], name)
         assert cursor["required"] is False
@@ -578,7 +583,7 @@ def test_list_projects_allowlisted_fields_and_only_reads_the_assignee_directory(
 
 @pytest.mark.parametrize("query", [
     {"limit": 101}, {"limit": 0}, {"offset": -1}, {"status": "cancelled"}, {"status": "open"},
-    {"revision": 0}, {"profile_id": ""},
+    {"revision": 0}, {"profile_id": ""}, {"q": "x" * 201},
 ])
 def test_list_validation_happens_before_any_upstream_call(tmp_path, monkeypatch, query):
     upstream = _Upstream()
@@ -636,6 +641,131 @@ def test_list_pagination_reports_next_offset_and_stops_at_the_end(tmp_path, monk
     assert len(second["items"]) == 5 and second["next_offset"] is None
     # An empty page never yields a cursor, so the client cannot be pinned forever.
     assert beyond["items"] == [] and beyond["next_offset"] is None
+
+
+# ---------------------------------------------------------------------------
+# Shape: list search (q is forwarded, never re-implemented here)
+# ---------------------------------------------------------------------------
+
+
+def test_list_sends_q_in_the_same_upstream_window_as_the_lane(tmp_path, monkeypatch):
+    upstream = _Upstream()
+    upstream.rows = [_issue(9, workspace_id="ws-default", status="in_progress")]
+    client, _, _ = _admin(tmp_path, monkeypatch, upstream)
+    binding = _source(client)
+    upstream.calls.clear()
+
+    response = client.get(
+        TASKS, params={**binding, "status": "in_progress", "q": "  WS-9\t", "offset": 25, "limit": 10},
+    )
+
+    assert response.status_code == 200, response.text
+    assert response.headers["cache-control"] == "no-store"
+    # One native read: the search rides the same window as the lane, upstream
+    # of LIMIT/OFFSET, so the page is cut from the filtered result.
+    assert upstream.calls[0]["query"] == {
+        "offset": "25", "limit": "10", "sort": "created_at", "direction": "desc",
+        "status": "in_progress", "q": "WS-9",
+    }
+    body = response.json()
+    assert set(body) == {"items", "total", "next_offset"} and body["total"] == 1
+    assert [item["id"] for item in body["items"]] == [ISSUE]
+    assert set(body["items"][0]) == CARD_KEYS
+
+
+@pytest.mark.parametrize("q", ["", "   ", "\t\n"], ids=["empty", "blank", "whitespace"])
+def test_list_treats_a_blank_q_as_no_search(tmp_path, monkeypatch, q):
+    upstream = _Upstream()
+    client, _, _ = _admin(tmp_path, monkeypatch, upstream)
+    binding = _source(client)
+    upstream.calls.clear()
+
+    response = client.get(TASKS, params={**binding, "q": q})
+
+    assert response.status_code == 200, response.text
+    # The unfiltered board: identical to a request that carries no q at all.
+    assert "q" not in upstream.calls[0]["query"]
+
+
+def test_list_accepts_a_q_of_exactly_200_characters(tmp_path, monkeypatch):
+    upstream = _Upstream()
+    client, _, _ = _admin(tmp_path, monkeypatch, upstream)
+    binding = _source(client)
+    upstream.calls.clear()
+
+    response = client.get(TASKS, params={**binding, "q": "x" * 200})
+
+    assert response.status_code == 200, response.text
+    assert upstream.calls[0]["query"]["q"] == "x" * 200
+
+
+def test_list_q_keeps_the_lane_and_workspace_guards(tmp_path, monkeypatch):
+    upstream = _Upstream()
+    upstream.rows = [
+        _issue(1, id=_id(101), workspace_id="ws-default", status="todo"),
+        _issue(2, id=_id(102), workspace_id="ws-other", status="todo"),           # foreign workspace
+        _issue(3, id=_id(103), workspace_id="ws-default", status="in_progress"),  # wrong lane
+    ]
+    client, _, _ = _admin(tmp_path, monkeypatch, upstream)
+    binding = _source(client)
+    search = {**binding, "status": "todo", "q": "Task"}
+
+    # A search never relaxes the lane: a drifted row still fails the page.
+    drifted = client.get(TASKS, params=search)
+    upstream.rows = upstream.rows[:2]
+    searched = client.get(TASKS, params=search)
+
+    assert drifted.status_code == 502 and _code(drifted) == "MULTICA_TASK_UPSTREAM_ERROR"
+    assert "items" not in drifted.text
+    # ...and never widens the workspace: a foreign row is still dropped.
+    assert [item["id"] for item in searched.json()["items"]] == [_id(101)]
+
+
+def test_list_q_pages_through_the_filtered_result(tmp_path, monkeypatch):
+    upstream = _Upstream()
+    client, _, _ = _admin(tmp_path, monkeypatch, upstream)
+    binding = _source(client)
+    upstream.calls.clear()
+    upstream.total = 30
+    upstream.rows = [_issue(n, id=_id(100 + n), workspace_id="ws-default") for n in range(25)]
+    first = client.get(TASKS, params={**binding, "status": "todo", "q": "Task"}).json()
+    upstream.rows = [_issue(n, id=_id(200 + n), workspace_id="ws-default") for n in range(5)]
+    second = client.get(TASKS, params={**binding, "status": "todo", "q": "Task", "offset": 25}).json()
+
+    # total / next_offset describe the filtered result, and a later page never
+    # leaves the search behind.
+    assert [(call["query"]["q"], call["query"]["offset"]) for call in upstream.calls] == [
+        ("Task", "0"), ("Task", "25"),
+    ]
+    assert first["total"] == 30 and first["next_offset"] == 25
+    assert len(second["items"]) == 5 and second["next_offset"] is None
+
+
+def test_list_q_never_bypasses_the_source_gates(tmp_path, monkeypatch):
+    upstream = _Upstream()
+    client, _, _ = _client(tmp_path, monkeypatch, upstream, role="editor")
+    shared = _source(client)
+    upstream.calls.clear()
+
+    denied = client.get(TASKS, params={**shared, "q": "Task"})
+    profile = _custom(client)
+    upstream.calls.clear()
+    stale = client.get(TASKS, params={
+        **_binding(profile), "revision": profile["revision"] + 1, "q": "Task",
+    })
+    missing = client.get(TASKS, params={"profile_id": profile["id"], "q": "Task"})
+    allowed = client.get(TASKS, params={**_binding(profile), "q": "Task"})
+
+    # The shared default stays admin-only, with or without a search.
+    assert denied.status_code == 403 and _code(denied) == "MULTICA_TASKS_FORBIDDEN"
+    assert stale.status_code == 409 and _code(stale) == "MULTICA_TASK_SOURCE_CHANGED"
+    assert missing.status_code == 422
+    assert allowed.status_code == 200 and allowed.json()["total"] == 0
+    # Of the personal-profile requests, only the valid one reached upstream, and
+    # only with the personal credential.
+    assert [(call["auth"], call["query"]["q"]) for call in upstream.calls] == [
+        (f"Bearer {CUSTOM['token']}", "Task"),
+    ]
 
 
 def test_list_drops_unverifiable_rows_but_keeps_upstream_paging(tmp_path, monkeypatch):

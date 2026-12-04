@@ -22,7 +22,8 @@ import type {
 // ⌘K/Ctrl+K 唤起全局搜索、输入草稿按会话缓存、全局搜索 Command 面板检索与跳转、
 // 历史分组 shadcn Sidebar 原语、空态品牌字号、
 // 左下角头像个人资料弹窗（固定尺寸、分区 tab 与后台同一弹窗）。
-// 任务中心：六列分页、安全 Markdown、深链、权限与版本校验、跨列移动及评论。
+// 任务中心：六列分页、表格视图（服务端分页/组合筛选/搜索）、执行状态原生投影、
+// 头部动作与全屏、安全 Markdown、深链、权限与版本校验、跨列移动及评论。
 
 const json = (route: Route, data: unknown, status = 200) => route.fulfill({
   status,
@@ -7348,18 +7349,26 @@ const taskProblem = (route: Route, status: number, code: string, message?: strin
 })
 
 interface MulticaTaskCall { kind: 'list' | 'detail' | 'comments'; path: string; params: URLSearchParams }
+/** GET /multica/tasks/execution-status 的原生投影读取（独立端点，不得混入任务详情统计） */
+interface MulticaTaskExecutionCall { path: string; params: URLSearchParams }
 interface MulticaTaskWrite { method: string; path: string; params: URLSearchParams; body: unknown }
 type MulticaTaskPageFixture = { items: Array<Record<string, unknown>>; total: number; next_offset: number | null }
 type MulticaTaskCommentsFixture = { items: Array<Record<string, unknown>>; next_before: string | null; next_before_id: string | null; truncated: boolean }
 type MulticaTaskProblemFixture = { status: number; code: string; message?: string }
+/** 与后端 MulticaTaskExecutionSnapshot 同构：items 按 issue_id 精确对应任务 */
+type MulticaTaskExecutionFixture = { items: Array<{ issue_id: string; status: string }>; complete: boolean }
 interface MulticaTasksMockOptions {
   /** 覆盖 GET /multica/profiles 的行目录（is_active 决定 active_profile_id）；省略则沿用 mockApis 的目录（含激活写回） */
   profiles?: () => Array<Record<string, unknown>>
   profilesFailure?: () => boolean
-  /** 列：按 status 返回一页或一个结构化错误；call 为该列第几次请求 */
-  list?: (status: string, offset: number, call: number) => MulticaTaskPageFixture | MulticaTaskProblemFixture
+  /** 列/表格：按 status 返回一页或一个结构化错误（表格「全部状态」不带 status，此处为空串；
+   *  q 为表格搜索词，仅表格请求携带）；call 为同一 status 的第几次请求 */
+  list?: (status: string, offset: number, call: number, q?: string) => MulticaTaskPageFixture | MulticaTaskProblemFixture
   detail?: (issueId: string, call: number) => Record<string, unknown> | MulticaTaskProblemFixture
   comments?: (issueId: string, before: string | null) => MulticaTaskCommentsFixture | MulticaTaskProblemFixture
+  /** GET /multica/tasks/execution-status 的投影快照（call 为第几次请求；可异步以模拟迟到响应）。
+   *  默认空且完整的快照——所有任务「暂无活动执行」，对既有看板用例零扰动 */
+  execution?: (call: number) => MulticaTaskExecutionFixture | MulticaTaskProblemFixture | Promise<MulticaTaskExecutionFixture | MulticaTaskProblemFixture>
   write?: (route: Route, call: MulticaTaskWrite) => Promise<void>
 }
 /** 结构化错误夹具：status 是数字状态码。成功体里的 status 是任务状态字符串（如 todo），不能据此判定 */
@@ -7369,6 +7378,7 @@ const isTaskProblem = (value: unknown): value is MulticaTaskProblemFixture =>
 /** 注册在 mockApis 之后，对任务接口优先命中；profile 目录只在显式给出时接管 */
 async function mockMulticaTasks(page: Page, options: MulticaTasksMockOptions = {}) {
   const calls: MulticaTaskCall[] = []
+  const executionCalls: MulticaTaskExecutionCall[] = []
   const profilesCalls: string[] = []
   const writes: string[] = []
   const writeCalls: MulticaTaskWrite[] = []
@@ -7387,7 +7397,8 @@ async function mockMulticaTasks(page: Page, options: MulticaTasksMockOptions = {
       return json(route, multicaProfilesResultFixture(options.profiles?.() ?? [], multicaUnconfiguredFixture))
     })
   }
-  await page.route('**/api/v2/super-assistant/multica/tasks**', route => {
+  let executionCount = 0
+  await page.route('**/api/v2/super-assistant/multica/tasks**', async route => {
     const request = route.request()
     const url = new URL(request.url())
     if (request.method() !== 'GET') {
@@ -7395,6 +7406,22 @@ async function mockMulticaTasks(page: Page, options: MulticaTasksMockOptions = {
       const call = { method: request.method(), path: url.pathname, params: url.searchParams, body: request.postDataJSON() as unknown }
       writeCalls.push(call)
       return options.write ? options.write(route, call) : route.fulfill({ status: 405 })
+    }
+    // 执行状态投影是独立读端点：必须先于「/tasks/{issue_id}」匹配，否则会被误当成任务详情
+    if (url.pathname === '/api/v2/super-assistant/multica/tasks/execution-status') {
+      executionCount += 1
+      executionCalls.push({ path: url.pathname, params: url.searchParams })
+      // 契约门禁：投影读取必须由当前生效 profile 与版本定位，缺参即拒绝
+      if (!url.searchParams.get('profile_id') || !url.searchParams.get('revision')) {
+        return taskProblem(route, 400, 'MULTICA_TASK_SOURCE_MISSING', '执行状态投影必须携带 profile_id 与 revision')
+      }
+      const result = options.execution ? await options.execution(executionCount) : { items: [], complete: true }
+      try {
+        return isTaskProblem(result) ? taskProblem(route, result.status, result.code, result.message) : json(route, result)
+      } catch {
+        // 弹窗关闭或切换配置时查询已被中止：迟到的 fulfill 无处投递，忽略即可
+      }
+      return
     }
     const match = url.pathname.match(/^\/api\/v2\/super-assistant\/multica\/tasks(?:\/([^/]+)(\/comments)?)?$/)
     if (!match) return route.fulfill({ status: 404 })
@@ -7405,7 +7432,7 @@ async function mockMulticaTasks(page: Page, options: MulticaTasksMockOptions = {
       listCounts.set(status, call)
       calls.push({ kind: 'list', path: url.pathname, params: url.searchParams })
       const result = options.list
-        ? options.list(status, Number(url.searchParams.get('offset')), call)
+        ? options.list(status, Number(url.searchParams.get('offset')), call, url.searchParams.get('q') ?? undefined)
         : { items: [], total: 0, next_offset: null }
       return isTaskProblem(result) ? taskProblem(route, result.status, result.code, result.message) : json(route, result)
     }
@@ -7428,15 +7455,17 @@ async function mockMulticaTasks(page: Page, options: MulticaTasksMockOptions = {
   const ofKind = (kind: MulticaTaskCall['kind']) => calls.filter(call => call.kind === kind)
   return {
     calls,
+    /** GET /tasks/execution-status 的调用序列（实时累积；独立统计，不混入 detailCalls） */
+    executionCalls,
     profilesCalls,
     writes,
     writeCalls,
     listCalls: () => ofKind('list'),
     detailCalls: () => ofKind('detail'),
     commentsCalls: () => ofKind('comments'),
-    /** 每个任务请求都必须带当前生效 profile 与版本；列表还必须带 status/offset/limit */
+    /** 每个任务请求（含执行状态投影）都必须带当前生效 profile 与版本；列表还必须带 status/offset/limit */
     expectScoped: (profileId: string, revision: string) => {
-      for (const call of calls) {
+      for (const call of [...calls, ...executionCalls]) {
         expect(call.params.get('profile_id')).toBe(profileId)
         expect(call.params.get('revision')).toBe(revision)
       }
@@ -7459,6 +7488,30 @@ async function hitTarget(target: Locator) {
     const { left, top, width, height } = element.getBoundingClientRect()
     return element.contains(document.elementFromPoint(left + width / 2, top + height / 2))
   })
+}
+
+// ---------- 表格视图与执行状态徽标（看板卡片与表格行共用徽标契约） ----------
+
+const tasksTable = (page: Page) => page.getByTestId('multica-tasks-table')
+const taskRow = (page: Page, id: string) => page.locator(`[data-multica-task-row="${id}"]`)
+/** 执行状态徽标：kind=card 定位看板卡片内的徽标，kind=row 定位表格行内的徽标 */
+const taskExecutionBadge = (scope: Locator, id: string, kind: 'card' | 'row' = 'card') => scope.locator(
+  kind === 'card' ? `[data-multica-task-card="${id}"] [data-multica-task-execution]` : `tr:has([data-multica-task-row="${id}"]) [data-multica-task-execution]`,
+)
+/** 视图切换（看板/表格）：详情内隐藏，名称与 aria-pressed 是冻结契约 */
+const tasksViewButton = (dialog: Locator, view: 'board' | 'table') =>
+  dialog.getByRole('button', { name: view === 'board' ? '看板' : '表格', exact: true })
+
+/** 弹窗入场/退出动效期间盒模型在插值：连续两次读数一致才算静止 */
+async function stableBoundingBox(target: Locator) {
+  let previous = (await target.boundingBox())!
+  for (let attempt = 0; attempt < 20; attempt++) {
+    await target.page().waitForTimeout(60)
+    const current = (await target.boundingBox())!
+    if (Math.abs(current.x - previous.x) < 0.1 && Math.abs(current.width - previous.width) < 0.1) return current
+    previous = current
+  }
+  return previous
 }
 
 test('任务中心：同列和 Esc 不写入；拖到空列确认后按所见版本提交，只重读两列', async ({ page }) => {
@@ -8361,4 +8414,573 @@ test('任务中心：打开期间聊天流式回复照常完成，关闭后回�
   await page.keyboard.press('Escape')
   await expect(dialog).toHaveCount(0)
   await expect(page.getByText('你好，我是超级助手')).toBeVisible()
+})
+
+// ---------- 任务中心：头部动作、全屏与表格视图（服务端分页/筛选/搜索） ----------
+
+test('任务中心：头部动作刷新/全屏/关闭同一行垂直居中且互不遮挡；关闭清理地址栏并回焦入口', async ({ page }) => {
+  await seedAuth(page)
+  await mockApis(page)
+  await mockMulticaTasks(page, {
+    profiles: () => [ownTaskProfile()],
+    list: status => status === 'todo' ? taskPage(taskCardFixture(ISSUE.todo1)) : taskPage(),
+  })
+  await page.goto('/#/super-assistant')
+  await page.getByRole('button', { name: '任务中心', exact: true }).click()
+  const dialog = tasksDialog(page)
+  await expect(taskColumn(dialog, 'todo').locator(`[data-multica-task-card="${ISSUE.todo1}"]`)).toBeVisible()
+  const refresh = dialog.locator('[data-multica-tasks-refresh]')
+  const fullscreen = dialog.getByRole('button', { name: '全屏', exact: true })
+  const close = dialog.getByRole('button', { name: '关闭', exact: true })
+  for (const action of [refresh, fullscreen, close]) await expect(action).toBeVisible()
+  // 三个动作共处同一动作行（flex + items-center）：刷新的父行也能命中全屏与关闭
+  const row = refresh.locator('xpath=..')
+  await expect(row.getByRole('button', { name: '全屏', exact: true })).toBeVisible()
+  await expect(row.getByRole('button', { name: '关闭', exact: true })).toBeVisible()
+  const layout = await refresh.evaluate(element => {
+    const row = element.parentElement!
+    const center = (node: Element) => {
+      const rect = node.getBoundingClientRect()
+      return rect.top + rect.height / 2
+    }
+    const style = getComputedStyle(row)
+    return { display: style.display, alignItems: style.alignItems, buttonCenter: center(element), rowCenter: center(row) }
+  })
+  expect(layout.display).toBe('flex')
+  expect(layout.alignItems).toBe('center')
+  expect(Math.abs(layout.buttonCenter - layout.rowCenter)).toBeLessThanOrEqual(1)
+  // 同一水平线从左到右排列且互不重叠
+  const boxes = (await Promise.all([refresh, fullscreen, close].map(action => action.boundingBox())))!
+  const centers = boxes.map(box => box!.y + box!.height / 2)
+  expect(Math.max(...centers) - Math.min(...centers)).toBeLessThanOrEqual(1)
+  expect(boxes[0]!.x).toBeLessThan(boxes[1]!.x)
+  expect(boxes[1]!.x).toBeLessThan(boxes[2]!.x)
+  expect(boxes[0]!.x + boxes[0]!.width).toBeLessThanOrEqual(boxes[1]!.x + 1)
+  expect(boxes[1]!.x + boxes[1]!.width).toBeLessThanOrEqual(boxes[2]!.x + 1)
+  // 可见性断言不检测遮挡：逐个命中测试（AGENTS §5）
+  for (const action of [refresh, fullscreen, close]) expect(await hitTarget(action)).toBe(true)
+  // 关闭：地址栏整组清除、焦点回到入口
+  await close.click()
+  await expect(dialog).toHaveCount(0)
+  await expect(page).not.toHaveURL(/multicaTasks=/)
+  await expect(page.getByRole('button', { name: '任务中心', exact: true })).toBeFocused()
+})
+
+test('任务中心：全屏铺满视口、退出还原原尺寸；Esc 依次详情 → 列表（仍全屏）→ 普通弹窗 → 关闭', async ({ page }) => {
+  await seedAuth(page)
+  await mockApis(page)
+  await mockMulticaTasks(page, {
+    profiles: () => [ownTaskProfile()],
+    list: status => status === 'todo' ? taskPage(taskCardFixture(ISSUE.todo1)) : taskPage(),
+  })
+  await page.goto('/#/super-assistant?multicaTasks=1')
+  const dialog = tasksDialog(page)
+  const card = dialog.locator(`[data-multica-task-card="${ISSUE.todo1}"]`)
+  await expect(card).toBeVisible()
+  const viewport = page.viewportSize()!
+  // 基准几何在入场动效静止后读取（避免把插值中的位置当成可还原尺寸）
+  const normalBox = await stableBoundingBox(dialog)
+  expect(normalBox.width).toBeLessThan(viewport.width)
+  await dialog.getByRole('button', { name: '全屏', exact: true }).click()
+  const exitFullscreen = dialog.getByRole('button', { name: '退出全屏', exact: true })
+  await expect(exitFullscreen).toBeVisible()
+  await expect.poll(async () => {
+    const box = await dialog.boundingBox()
+    return box ? [box.x, box.y, box.width, box.height] : null
+  }).toEqual([expect.closeTo(0, 1), expect.closeTo(0, 1), expect.closeTo(viewport.width, 1), expect.closeTo(viewport.height, 1)])
+  // Esc 分层（自内向外）：详情 → 列表（仍全屏）→ 普通弹窗 → 关闭
+  await card.click()
+  const detail = page.getByTestId('multica-task-detail')
+  await expect(detail.locator('[data-multica-task-title]')).toBeVisible()
+  await page.keyboard.press('Escape')
+  await expect(detail).toHaveCount(0)
+  await expect(page.getByTestId('multica-tasks-board')).toBeVisible()
+  const stillFullscreen = (await dialog.boundingBox())!
+  expect(stillFullscreen.x).toBeCloseTo(0, 0)
+  expect(stillFullscreen.width).toBeCloseTo(viewport.width, 0)
+  await expect(exitFullscreen).toBeVisible()
+  // 列表内再 Esc：先退出全屏回到普通弹窗（深链打开无入口，关闭后不做回焦断言）
+  await page.keyboard.press('Escape')
+  await expect(dialog.getByRole('button', { name: '全屏', exact: true })).toBeVisible()
+  await expect(exitFullscreen).toHaveCount(0)
+  await expect.poll(async () => (await dialog.boundingBox())?.width ?? null).toBeLessThan(viewport.width)
+  await page.keyboard.press('Escape')
+  await expect(dialog).toHaveCount(0)
+  await expect(page).not.toHaveURL(/multicaTasks=/)
+  // 重新打开默认非全屏；退出全屏恢复进入前的尺寸
+  await page.getByRole('button', { name: '任务中心', exact: true }).click()
+  await expect(card).toBeVisible()
+  expect((await dialog.boundingBox())!.width).toBeLessThan(viewport.width)
+  await dialog.getByRole('button', { name: '全屏', exact: true }).click()
+  await expect(exitFullscreen).toBeVisible()
+  await exitFullscreen.click()
+  await expect(dialog.getByRole('button', { name: '全屏', exact: true })).toBeVisible()
+  // 退出动效静止后与基准几何一致
+  const restored = await stableBoundingBox(dialog)
+  expect(Math.abs(restored.x - normalBox.x)).toBeLessThanOrEqual(1)
+  expect(Math.abs(restored.width - normalBox.width)).toBeLessThanOrEqual(1)
+})
+
+test('任务中心：全屏期间写入在途锁定 Esc——不关弹窗也不丢几何', async ({ page }) => {
+  await seedAuth(page)
+  await mockApis(page)
+  let releaseWrite!: () => void
+  const gate = new Promise<void>(resolve => { releaseWrite = resolve })
+  let saved: ReturnType<typeof taskCommentFixture> | null = null
+  const api = await mockMulticaTasks(page, {
+    profiles: () => [ownTaskProfile()],
+    list: status => status === 'todo' ? taskPage(taskCardFixture(ISSUE.todo1)) : taskPage(),
+    comments: () => taskCommentPage(...(saved ? [saved] : [])),
+    write: async route => {
+      await gate
+      saved = taskCommentFixture(taskIssue(90), '全屏期间的评论')
+      await json(route, saved, 201)
+    },
+  })
+  await page.goto('/#/super-assistant?multicaTasks=1')
+  const dialog = tasksDialog(page)
+  await dialog.locator(`[data-multica-task-card="${ISSUE.todo1}"]`).click()
+  await dialog.getByRole('button', { name: '全屏', exact: true }).click()
+  await expect(dialog.getByRole('button', { name: '退出全屏', exact: true })).toBeVisible()
+  const viewport = page.viewportSize()!
+  const detail = page.getByTestId('multica-task-detail')
+  await detail.getByRole('textbox', { name: '新增评论' }).fill('全屏期间提交')
+  await detail.getByRole('button', { name: '发表评论' }).click()
+  // 写入确已在途（请求已发出且被服务端闸门挂起）再按 Esc
+  await expect.poll(() => api.writeCalls.length).toBe(1)
+  // 写入在途：Esc 既不关弹窗也不退全屏，草稿原样保留
+  await page.keyboard.press('Escape')
+  await expect(dialog).toBeVisible()
+  await expect(detail).toBeVisible()
+  await expect(detail.getByRole('textbox', { name: '新增评论' })).toHaveValue('全屏期间提交')
+  try {
+    await expect.poll(async () => {
+      const box = await dialog.boundingBox()
+      return box ? box.width : null
+    }).toBeCloseTo(viewport.width, 0)
+  } finally {
+    releaseWrite()
+  }
+  // 写入结束后 Esc 恢复分层：先回列表
+  await expect(detail.locator(`[data-multica-task-comment="${taskIssue(90)}"]`)).toHaveCount(1)
+  await page.keyboard.press('Escape')
+  await expect(detail).toHaveCount(0)
+  await expect(page.getByTestId('multica-tasks-board')).toBeVisible()
+})
+
+test('任务中心：看板/表格切换——aria-pressed 互斥、地址栏保持、看板已加载分页与横向滚动保留', async ({ page }) => {
+  await seedAuth(page)
+  await mockApis(page)
+  await page.setViewportSize({ width: 1024, height: 700 })
+  await mockMulticaTasks(page, {
+    profiles: () => [ownTaskProfile()],
+    list: (status, offset) => {
+      if (status === 'todo') return offset === 0
+        ? { items: [taskCardFixture(ISSUE.todo1), taskCardFixture(ISSUE.todo2)], total: 4, next_offset: 2 }
+        : { items: [taskCardFixture(ISSUE.todo3, { title: '深水任务', identifier: 'TEAM-DEEP' })], total: 4, next_offset: null }
+      return taskPage()
+    },
+  })
+  await page.goto('/#/super-assistant?multicaTasks=1')
+  const dialog = tasksDialog(page)
+  const todo = taskColumn(dialog, 'todo')
+  await expect(todo.locator('[data-multica-task-card]')).toHaveCount(2)
+  await todo.getByRole('button', { name: '加载更多' }).click()
+  await expect(todo.locator(`[data-multica-task-card="${ISSUE.todo3}"]`)).toBeVisible()
+  // 看板横向滚动位置与已合并分页一样属于「已加载状态」，切视图不得重置
+  const scroller = page.getByTestId('multica-tasks-scroller')
+  await scroller.evaluate(element => { element.scrollLeft = element.scrollWidth })
+  await expect.poll(() => scroller.evaluate(element => element.scrollLeft)).toBeGreaterThan(0)
+  const boardScrollLeft = await scroller.evaluate(element => element.scrollLeft)
+
+  const boardButton = tasksViewButton(dialog, 'board')
+  const tableButton = tasksViewButton(dialog, 'table')
+  await expect(boardButton).toHaveAttribute('aria-pressed', 'true')
+  await expect(tableButton).toHaveAttribute('aria-pressed', 'false')
+  const url = page.url()
+  await tableButton.click()
+  await expect(tasksTable(page)).toBeVisible()
+  await expect(page.getByTestId('multica-tasks-board')).toBeHidden()
+  await expect(tableButton).toHaveAttribute('aria-pressed', 'true')
+  await expect(boardButton).toHaveAttribute('aria-pressed', 'false')
+  // 视图是弹窗内展示态：看板/列表位置的地址栏契约不变，不写任何新参数
+  expect(page.url()).toBe(url)
+  await boardButton.click()
+  await expect(page.getByTestId('multica-tasks-board')).toBeVisible()
+  await expect(tasksTable(page)).toBeHidden()
+  await expect(todo.locator('[data-multica-task-card]')).toHaveCount(3)
+  expect(await scroller.evaluate(element => element.scrollLeft)).toBe(boardScrollLeft)
+  expect(page.url()).toBe(url)
+})
+
+test('任务中心：表格服务端分页——下一页/上一页按 offset 游标请求、页脚如实；状态筛选枚举齐全并重置回第一页', async ({ page }) => {
+  await seedAuth(page)
+  await mockApis(page)
+  const api = await mockMulticaTasks(page, {
+    profiles: () => [ownTaskProfile()],
+    list: (status, offset) => {
+      if (status === 'todo') return taskPage(taskCardFixture(ISSUE.todo1))
+      if (status === 'done') return taskPage(taskCardFixture(ISSUE.done1, { status: 'done' }))
+      // 表格「全部状态」请求不带 status：两页由原生 next_offset 游标推进
+      if (offset === 0) return { items: [taskCardFixture(ISSUE.todo1), taskCardFixture(ISSUE.todo2)], total: 30, next_offset: 25 }
+      return { items: [taskCardFixture(ISSUE.todo3, { status: 'done', title: '深水任务', identifier: 'TEAM-DEEP' })], total: 30, next_offset: null }
+    },
+  })
+  await page.goto('/#/super-assistant?multicaTasks=1')
+  const dialog = tasksDialog(page)
+  await expect(taskColumn(dialog, 'todo').locator('[data-multica-task-card]')).toHaveCount(1)
+  await tasksViewButton(dialog, 'table').click()
+  const table = tasksTable(page)
+  const scroll = page.getByTestId('multica-tasks-table-scroll')
+  await expect(scroll).toBeVisible()
+  expect(await scroll.evaluate(element => element.getAttribute('aria-label'))).toBe('任务表格')
+  await expect(table.locator('[data-multica-task-row]')).toHaveCount(2)
+  await expect(taskRow(page, ISSUE.todo1)).toHaveAttribute('data-multica-task-row', ISSUE.todo1)
+  const footer = (text: string) => table.getByText(text, { exact: true })
+  await expect(footer('共 30 项 · 第 1 页')).toBeVisible()
+  const previous = table.getByRole('button', { name: '上一页', exact: true })
+  const next = table.getByRole('button', { name: '下一页', exact: true })
+  await expect(previous).toBeDisabled()
+  await expect(next).toBeEnabled()
+  // 服务端分页：下一页携带游标 offset=25，页脚与按钮态如实
+  await next.click()
+  await expect(table.locator('[data-multica-task-row]')).toHaveCount(1)
+  await expect(footer('共 30 项 · 第 2 页')).toBeVisible()
+  await expect(previous).toBeEnabled()
+  await expect(next).toBeDisabled()
+  const tableOffsets = () => api.listCalls().filter(call => call.params.get('status') === null).map(call => call.params.get('offset'))
+  expect(tableOffsets()).toEqual(['0', '25'])
+  // 回上一页恢复第一页：表格查询 gcTime=0，离开的页已被回收，回看即按游标重新请求
+  await previous.click()
+  await expect(footer('共 30 项 · 第 1 页')).toBeVisible()
+  expect(tableOffsets()).toEqual(['0', '25', '0'])
+  // 状态筛选：「全部状态」+ 六列中文枚举；换筛选重置回第一页
+  const filter = table.getByRole('combobox', { name: '筛选任务状态' })
+  await filter.click()
+  for (const name of ['全部状态', ...COLUMN_HEADINGS]) {
+    await expect(page.getByRole('option', { name, exact: true })).toBeVisible()
+  }
+  const option = page.getByRole('option', { name: '已完成', exact: true })
+  await expect.poll(() => hitTarget(option)).toBe(true)
+  await option.click()
+  await expect(footer('共 1 项 · 第 1 页')).toBeVisible()
+  await expect(taskRow(page, ISSUE.done1)).toBeVisible()
+  const doneOffsets = () => api.listCalls().filter(call => call.params.get('status') === 'done').map(call => call.params.get('offset'))
+  expect(doneOffsets()).toEqual(['0', '0'])
+  await expect(filter).toContainText('已完成')
+  api.expectScoped('mp-custom-1', '3')
+})
+
+test('任务中心：表格复核来源失效时移除先前的结果', async ({ page }) => {
+  await seedAuth(page)
+  await mockApis(page)
+  let sourceChanged = false
+  await mockMulticaTasks(page, {
+    profiles: () => [ownTaskProfile()],
+    list: status => {
+      if (status) return taskPage()
+      return sourceChanged
+        ? { status: 409, code: 'MULTICA_TASK_SOURCE_CHANGED' }
+        : taskPage(taskCardFixture(ISSUE.todo1, { status: 'custom_review', status_name: '等待验收' }))
+    },
+  })
+  await page.goto('/#/super-assistant?multicaTasks=1')
+  const dialog = tasksDialog(page)
+  await tasksViewButton(dialog, 'table').click()
+  const table = tasksTable(page)
+  await expect(taskRow(page, ISSUE.todo1)).toBeVisible()
+  await expect(table.getByRole('cell', { name: '等待验收', exact: true })).toBeVisible()
+
+  sourceChanged = true
+  await dialog.getByRole('button', { name: '刷新', exact: true }).click()
+  await expect(table.getByRole('alert')).toContainText('Multica 配置已变化')
+  await expect(taskRow(page, ISSUE.todo1)).toHaveCount(0)
+  await expect(table.getByRole('status')).not.toContainText('共 1 项')
+})
+
+test('任务中心：表格组合筛选与搜索——找到看板首页之外的任务；详情内隐藏视图切换，返回表格保留条件与焦点', async ({ page }) => {
+  await seedAuth(page)
+  await mockApis(page)
+  const deepTask = taskCardFixture(ISSUE.todo3, { title: '深水任务', identifier: 'TEAM-DEEP' })
+  const api = await mockMulticaTasks(page, {
+    profiles: () => [ownTaskProfile()],
+    // 搜索由服务端在分页之前执行：命中深水任务（看板 todo 列第一页看不到它）
+    list: (status, offset, _call, q) => {
+      if (q) return { items: [deepTask], total: 1, next_offset: null }
+      if (status === 'todo') return offset === 0
+        ? { items: [taskCardFixture(ISSUE.todo1), taskCardFixture(ISSUE.todo2)], total: 4, next_offset: 2 }
+        : { items: [deepTask], total: 4, next_offset: null }
+      if (!status) return { items: [taskCardFixture(ISSUE.todo1), taskCardFixture(ISSUE.todo2)], total: 4, next_offset: 2 }
+      return taskPage()
+    },
+    execution: () => ({ items: [{ issue_id: ISSUE.todo3, status: 'queued' }], complete: true }),
+    detail: issueId => ({ ...taskCardFixture(issueId, issueId === ISSUE.todo3 ? { title: '深水任务', identifier: 'TEAM-DEEP' } : {}), description: '深水任务详情正文', children: [], web_url: null, labels: [] }),
+  })
+  await page.goto('/#/super-assistant?multicaTasks=1')
+  const dialog = tasksDialog(page)
+  await expect(taskColumn(dialog, 'todo').locator('[data-multica-task-card]')).toHaveCount(2)
+  await expect(dialog.getByText('深水任务')).toHaveCount(0)
+  await tasksViewButton(dialog, 'table').click()
+  const table = tasksTable(page)
+  const search = table.getByRole('searchbox', { name: '搜索任务' })
+  await expect(search).toHaveAttribute('placeholder', '搜索标题或编号')
+  await search.fill('深水')
+  const row = taskRow(page, ISSUE.todo3)
+  await expect(row).toBeVisible()
+  await expect(row).toContainText('深水任务')
+  await expect(table.getByText('共 1 项 · 第 1 页', { exact: true })).toBeVisible()
+  // 表格行同样携带执行状态徽标（与卡片同一投影快照）
+  await expect(taskExecutionBadge(table, ISSUE.todo3, 'row')).toHaveText('排队中')
+  const searchCall = api.listCalls().find(call => call.params.get('q') === '深水')!
+  expect(searchCall.params.get('offset')).toBe('0')
+  expect(searchCall.params.get('limit')).toBe('25')
+  // 组合筛选：状态与关键词进入同一请求
+  const filter = table.getByRole('combobox', { name: '筛选任务状态' })
+  await filter.click()
+  const option = page.getByRole('option', { name: '待办', exact: true })
+  await expect.poll(() => hitTarget(option)).toBe(true)
+  await option.click()
+  await expect(row).toBeVisible()
+  const combined = api.listCalls().filter(call => call.params.get('q') === '深水').pop()!
+  expect(combined.params.get('status')).toBe('todo')
+  await expect(filter).toContainText('待办')
+  // 详情：从表格行进入沿用既有地址栏契约；视图切换在详情内隐藏；返回表格条件与焦点保留
+  await row.click()
+  const detail = page.getByTestId('multica-task-detail')
+  await expect(detail.locator('[data-multica-task-title]')).toHaveText('深水任务')
+  await expect(tasksViewButton(dialog, 'board')).toBeHidden()
+  await expect(tasksViewButton(dialog, 'table')).toBeHidden()
+  await expect(page).toHaveURL(new RegExp(`multicaTasks=1&multicaIssue=${ISSUE.todo3}&multicaTaskProfile=mp-custom-1&multicaTaskRevision=3$`))
+  await detail.getByRole('button', { name: /返回(表格|看板)/ }).click()
+  await expect(detail).toHaveCount(0)
+  await expect(table).toBeVisible()
+  await expect(search).toHaveValue('深水')
+  await expect(filter).toContainText('待办')
+  await expect(table.getByText('共 1 项 · 第 1 页', { exact: true })).toBeVisible()
+  await expect(row).toBeFocused()
+  await expect(page).not.toHaveURL(/multicaIssue=/)
+})
+
+test('任务中心：表格页码/滚动与行焦点贯穿详情保留，看板往返不重置表格状态', async ({ page }) => {
+  await seedAuth(page)
+  await mockApis(page)
+  await page.setViewportSize({ width: 1024, height: 700 })
+  // 表格按 limit=25 分页：两页各 25 条（服务端不超发），游标耗尽于第 2 页
+  const tableRows = Array.from({ length: 50 }, (_, index) => taskCardFixture(
+    taskIssue(100 + index),
+    { status: 'done', title: `归档任务 ${String(index + 1).padStart(2, '0')}` },
+  ))
+  await mockMulticaTasks(page, {
+    profiles: () => [ownTaskProfile()],
+    list: (status, offset) => {
+      if (status === 'todo') return offset === 0
+        ? { items: [taskCardFixture(ISSUE.todo1), taskCardFixture(ISSUE.todo2)], total: 4, next_offset: 2 }
+        : { items: [taskCardFixture(ISSUE.todo3)], total: 4, next_offset: null }
+      if (!status) return offset === 0
+        ? { items: tableRows.slice(0, 25), total: 50, next_offset: 25 }
+        : { items: tableRows.slice(25, 50), total: 50, next_offset: null }
+      return taskPage()
+    },
+  })
+  await page.goto('/#/super-assistant?multicaTasks=1')
+  const dialog = tasksDialog(page)
+  const todo = taskColumn(dialog, 'todo')
+  await expect(todo.locator('[data-multica-task-card]')).toHaveCount(2)
+  await todo.getByRole('button', { name: '加载更多' }).click()
+  await expect(todo.locator('[data-multica-task-card]')).toHaveCount(3)
+  await tasksViewButton(dialog, 'table').click()
+  const table = tasksTable(page)
+  await expect(table.locator('[data-multica-task-row]')).toHaveCount(25)
+  await table.getByRole('button', { name: '下一页', exact: true }).click()
+  await expect(table.getByText('共 50 项 · 第 2 页', { exact: true })).toBeVisible()
+  const scroll = page.getByTestId('multica-tasks-table-scroll')
+  await scroll.evaluate(element => { element.scrollTop = 240 })
+  await expect.poll(() => scroll.evaluate(element => element.scrollTop)).toBeGreaterThan(200)
+  const target = taskIssue(130)
+  const row = taskRow(page, target)
+  await row.click()
+  const detail = page.getByTestId('multica-task-detail')
+  await expect(detail.locator('[data-multica-task-title]')).toBeVisible()
+  await detail.getByRole('button', { name: /返回(表格|看板)/ }).click()
+  // 返回：仍在第 2 页、滚动位置与行焦点原样保留
+  await expect(table.getByText('共 50 项 · 第 2 页', { exact: true })).toBeVisible()
+  expect(await scroll.evaluate(element => element.scrollTop)).toBeGreaterThan(200)
+  await expect(row).toBeFocused()
+  // 看板往返：看板已合并分页保留，表格页码不重置
+  await tasksViewButton(dialog, 'board').click()
+  await expect(page.getByTestId('multica-tasks-board')).toBeVisible()
+  await expect(todo.locator('[data-multica-task-card]')).toHaveCount(3)
+  await tasksViewButton(dialog, 'table').click()
+  await expect(table.getByText('共 50 项 · 第 2 页', { exact: true })).toBeVisible()
+  await expect(table.locator('[data-multica-task-row]')).toHaveCount(25)
+})
+
+// ---------- 任务中心：执行状态原生投影（每弹窗一次，独立于任务读路径） ----------
+
+test('任务中心：执行状态单次投影读取——按 issue 精确身份投影，加载中/缺失如实，手动刷新重读且不逐卡请求', async ({ page }) => {
+  await seedAuth(page)
+  await mockApis(page)
+  let releaseFirst!: () => void
+  const firstGate = new Promise<void>(resolve => { releaseFirst = resolve })
+  const api = await mockMulticaTasks(page, {
+    profiles: () => [ownTaskProfile()],
+    list: status => status === 'todo'
+      ? taskPage(
+        taskCardFixture(ISSUE.todo1),
+        taskCardFixture(ISSUE.todo2, { title: '同编号任务' }),
+        taskCardFixture(ISSUE.todo3),
+      )
+      : status === 'done' ? taskPage(taskCardFixture(ISSUE.done1, { status: 'done' })) : taskPage(),
+    execution: async call => {
+      if (call === 1) await firstGate
+      return call === 1
+        ? { items: [{ issue_id: ISSUE.todo1, status: 'running' }, { issue_id: ISSUE.todo2.toUpperCase(), status: 'queued' }], complete: true }
+        : { items: [{ issue_id: ISSUE.todo3, status: 'dispatched' }], complete: false }
+    },
+  })
+  await page.goto('/#/super-assistant?multicaTasks=1')
+  const dialog = tasksDialog(page)
+  const todo = taskColumn(dialog, 'todo')
+  await expect(todo.locator('[data-multica-task-card]')).toHaveCount(3)
+  // todo1 与 todo2 共用 TEAM-AAAA 编号：快照按 issue_id 精确身份投影，不按编号
+  await expect(todo.locator(`[data-multica-task-card="${ISSUE.todo2}"]`)).toContainText('TEAM-AAAA')
+  // 投影未返回前如实标注读取中（每张卡都有且只有一个徽标）
+  await expect(taskExecutionBadge(dialog, ISSUE.todo1)).toHaveText('读取执行状态…')
+  await expect(taskExecutionBadge(dialog, ISSUE.done1)).toHaveText('读取执行状态…')
+  releaseFirst()
+  await expect(taskExecutionBadge(dialog, ISSUE.todo1)).toHaveText('运行中')
+  // 同编号、大小写不同的 id：按自己的 issue_id 投影
+  await expect(taskExecutionBadge(dialog, ISSUE.todo2)).toHaveText('排队中')
+  // 完整快照里缺席的任务：没有可见的活动执行
+  await expect(taskExecutionBadge(dialog, ISSUE.todo3)).toHaveText('暂无活动执行')
+  await expect(taskExecutionBadge(dialog, ISSUE.done1)).toHaveText('暂无活动执行')
+  for (const id of [ISSUE.todo1, ISSUE.todo2, ISSUE.todo3, ISSUE.done1]) {
+    await expect(taskExecutionBadge(dialog, id)).toHaveCount(1)
+  }
+  // 每弹窗一次投影读取：按当前生效 profile 与版本定位；不为每张卡发单任务请求
+  expect(api.executionCalls).toHaveLength(1)
+  expect(api.executionCalls[0].params.get('profile_id')).toBe('mp-custom-1')
+  expect(api.executionCalls[0].params.get('revision')).toBe('3')
+  expect(api.listCalls()).toHaveLength(6)
+  expect(api.detailCalls()).toEqual([])
+  // 手动刷新触发重读；部分快照（complete=false）里缺席的任务如实标注不可确认
+  await dialog.locator('[data-multica-tasks-refresh]').click()
+  await expect(taskExecutionBadge(dialog, ISSUE.todo3)).toHaveText('派发中')
+  await expect(taskExecutionBadge(dialog, ISSUE.todo1)).toHaveText('执行状态不可确认')
+  await expect(taskExecutionBadge(dialog, ISSUE.todo2)).toHaveText('执行状态不可确认')
+  await expect(taskExecutionBadge(dialog, ISSUE.done1)).toHaveText('执行状态不可确认')
+  expect(api.executionCalls).toHaveLength(2)
+  expect(api.detailCalls()).toEqual([])
+  api.expectScoped('mp-custom-1', '3')
+})
+
+test('任务中心：执行状态 429 限流如实标注不可确认，不触发逐卡请求；刷新恢复后重读', async ({ page }) => {
+  await seedAuth(page)
+  await mockApis(page)
+  const api = await mockMulticaTasks(page, {
+    profiles: () => [ownTaskProfile()],
+    list: status => status === 'todo'
+      ? taskPage(taskCardFixture(ISSUE.todo1), taskCardFixture(ISSUE.todo2))
+      : taskPage(),
+    execution: call => call === 1
+      ? { status: 429, code: 'MULTICA_TASK_RATE_LIMIT', message: 'rate limited' }
+      : { items: [{ issue_id: ISSUE.todo1, status: 'running' }], complete: true },
+  })
+  await page.goto('/#/super-assistant?multicaTasks=1')
+  const dialog = tasksDialog(page)
+  await expect(taskColumn(dialog, 'todo').locator('[data-multica-task-card]')).toHaveCount(2)
+  // 投影被限流：所有徽标如实标注不可确认，不用乐观猜测填充
+  await expect(taskExecutionBadge(dialog, ISSUE.todo1)).toHaveText('执行状态不可确认')
+  await expect(taskExecutionBadge(dialog, ISSUE.todo2)).toHaveText('执行状态不可确认')
+  expect(api.executionCalls).toHaveLength(1)
+  expect(api.detailCalls()).toEqual([])
+  // 手动刷新重读投影；恢复后按新快照展示
+  await dialog.locator('[data-multica-tasks-refresh]').click()
+  await expect(taskExecutionBadge(dialog, ISSUE.todo1)).toHaveText('运行中')
+  await expect(taskExecutionBadge(dialog, ISSUE.todo2)).toHaveText('暂无活动执行')
+  expect(api.executionCalls).toHaveLength(2)
+  expect(api.detailCalls()).toEqual([])
+  api.expectScoped('mp-custom-1', '3')
+})
+
+test('任务中心：执行状态按当前配置定位——切换配置后迟到响应不回灌旧空间数据', async ({ page }) => {
+  await seedAuth(page)
+  await mockApis(page)
+  let switched = false
+  let releaseOld!: () => void
+  const oldGate = new Promise<void>(resolve => { releaseOld = resolve })
+  const api = await mockMulticaTasks(page, {
+    profiles: () => [switched
+      ? multicaCustomProfileFixture({ id: 'mp-custom-2', is_active: true, revision: 5 })
+      : ownTaskProfile()],
+    list: status => status === 'todo' ? taskPage(taskCardFixture(ISSUE.todo1)) : taskPage(),
+    execution: async call => {
+      if (call === 1) {
+        await oldGate
+        return { items: [{ issue_id: ISSUE.todo1, status: 'running' }], complete: true }
+      }
+      return { items: [], complete: true }
+    },
+  })
+  await page.goto('/#/super-assistant?multicaTasks=1')
+  const dialog = tasksDialog(page)
+  await expect(taskColumn(dialog, 'todo').locator(`[data-multica-task-card="${ISSUE.todo1}"]`)).toBeVisible()
+  expect(api.executionCalls).toHaveLength(1)
+  // 在别处切换生效配置后经「刷新」复核：投影按新 profile 与版本重新读取
+  switched = true
+  await dialog.locator('[data-multica-tasks-refresh]').click()
+  await expect.poll(() => api.executionCalls.length).toBe(2)
+  expect(api.executionCalls.map(call => [call.params.get('profile_id'), call.params.get('revision')]))
+    .toEqual([['mp-custom-1', '3'], ['mp-custom-2', '5']])
+  await expect(taskExecutionBadge(dialog, ISSUE.todo1)).toHaveText('暂无活动执行')
+  // 旧空间的迟到响应到达后不得把徽标改回「运行中」
+  releaseOld()
+  await page.evaluate(() => new Promise(resolve => setTimeout(resolve, 150)))
+  await expect(taskExecutionBadge(dialog, ISSUE.todo1)).toHaveText('暂无活动执行')
+  await expect(dialog.getByText('运行中', { exact: true })).toHaveCount(0)
+})
+
+test('任务中心（窄屏 390px）：无全屏入口，表格搜索/筛选与行触控目标可用，详情可返回表格', async ({ page }) => {
+  await seedAuth(page)
+  await mockApis(page)
+  await mockMulticaTasks(page, {
+    profiles: () => [ownTaskProfile()],
+    list: status => status === 'todo' || !status ? taskPage(taskCardFixture(ISSUE.todo1)) : taskPage(),
+  })
+  await page.setViewportSize({ width: 390, height: 844 })
+  await page.goto('/#/super-assistant?multicaTasks=1')
+  const dialog = tasksDialog(page)
+  await expect(dialog).toBeVisible()
+  // 窄屏默认铺满视口：不再提供桌面专属的「全屏」入口，关闭仍可达
+  await expect.poll(async () => { const box = await dialog.boundingBox(); return box ? [box.x, box.width] : null })
+    .toEqual([expect.closeTo(0, 0), expect.closeTo(390, 0)])
+  await expect(dialog.getByRole('button', { name: '全屏', exact: true })).toBeHidden()
+  await expect(dialog.getByRole('button', { name: '退出全屏', exact: true })).toBeHidden()
+  await expect(dialog.getByRole('button', { name: '关闭', exact: true })).toBeVisible()
+  await tasksViewButton(dialog, 'table').click()
+  const table = tasksTable(page)
+  const search = table.getByRole('searchbox', { name: '搜索任务' })
+  await expect(search).toBeVisible()
+  const row = taskRow(page, ISSUE.todo1)
+  await expect(row).toBeVisible()
+  // 触控目标：搜索框与行标题按钮不小于 44px
+  expect((await search.boundingBox())!.height).toBeGreaterThanOrEqual(44)
+  expect((await row.boundingBox())!.height).toBeGreaterThanOrEqual(44)
+  const filter = table.getByRole('combobox', { name: '筛选任务状态' })
+  expect((await filter.boundingBox())!.height).toBeGreaterThanOrEqual(44)
+  await filter.click()
+  const option = page.getByRole('option', { name: '待办', exact: true })
+  await expect.poll(() => hitTarget(option)).toBe(true)
+  await option.click()
+  await expect(row).toBeVisible()
+  await expect(table.getByText('共 1 项 · 第 1 页', { exact: true })).toBeVisible()
+  // 详情单列可返回表格，Esc 分层照旧
+  await row.click()
+  const detail = page.getByTestId('multica-task-detail')
+  await expect(detail.locator('[data-multica-task-title]')).toBeVisible()
+  await detail.getByRole('button', { name: /返回(表格|看板)/ }).click()
+  await expect(table).toBeVisible()
+  await page.keyboard.press('Escape')
+  await expect(dialog).toHaveCount(0)
+  await expect(page).not.toHaveURL(/multicaTasks=/)
 })

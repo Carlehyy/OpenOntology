@@ -179,6 +179,8 @@ ReUI 组件按该引入流程入库：上游一个文件常含多种模式，只
 - **用法**：Radix `Dialog` 一律经 `DialogHeader`（icon 可选）组装头部，
   禁止手写图标盒或把图标内联进 `DialogTitle`；`Modal` 继续走内建
   `headerIcon`。无图标头部为合法形态（纯文字列，不加光学补偿）。
+- 有多个常驻图标操作时，可将刷新、全屏、关闭放进同一 `actions` 操作组。
+  使用组内的 `DialogClose` 时隐藏默认绝对定位关闭钮，并移除 `pr-14` 关闭符预留。
 - 超级助手工作台内的紧凑面板弹窗（AssistantConfiguration/Evolution）允许
   经 className 覆盖为小字号密度变体，但几何与间距仍走本模板。
 - 手写 overlay 一律收敛回 `ui/dialog` / `ui/Modal` 标准壳（2026-09 已完成

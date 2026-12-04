@@ -1,21 +1,24 @@
 import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react'
-import { useQuery, useQueryClient, type QueryFilters } from '@tanstack/react-query'
-import { Kanban, RefreshCw } from 'lucide-react'
+import { skipToken, useQuery, useQueryClient, type QueryFilters } from '@tanstack/react-query'
+import { Columns3, Kanban, Maximize, Minimize, RefreshCw, Table2, X } from 'lucide-react'
 import { toast } from 'sonner'
 import { superAssistantApi, type MulticaProfilesResult, type MulticaTaskCard, type MulticaTaskStatus } from '@/api/superAssistant'
 import { Alert } from '@/components/ui/Alert'
 import { Button } from '@/components/ui/Button'
 import { ConfirmDialog } from '@/components/ui/ConfirmDialog'
+import { DialogClose } from '@/components/ui/dialog'
 import { EmptyState, LoadingState } from '@/components/ui/LoadingState'
 import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from '@/components/ui/select'
+import { cn } from '@/lib/utils'
 import { DialogShell } from './AssistantConfiguration'
 import MulticaTaskBoard from './MulticaTaskBoard'
 import MulticaTaskDetail from './MulticaTaskDetail'
 import MulticaTaskProblemAlert, { TASK_TOUCH_BUTTON } from './MulticaTaskProblemAlert'
+import MulticaTaskTable from './MulticaTaskTable'
 import {
   STALE_ISSUE_NOTICE, TASKS_BOARD_LOCATION, TASK_STATUSES, TASK_STATUS_LABEL,
   isMulticaTaskStatus, multicaTasksOwnerKey, multicaTasksQueryKey, resolveRequestedIssue, resolveTaskScope,
-  taskFailure, taskIssueRevision, taskWriteFailure, taskWriteProblem, type MulticaTasksLocation,
+  taskExecutionIndex, taskFailure, taskIssueRevision, taskWriteFailure, taskWriteProblem, type MulticaTasksLocation,
 } from '../multicaTaskModel'
 
 interface TaskMove {
@@ -28,9 +31,15 @@ interface TaskMove {
   target: MulticaTaskStatus | null
 }
 
-/** 窄屏全屏铺满（与规则路由弹窗同规格）：安全区留白、关闭钮触控尺寸；桌面固定高度，
- *  看板列与详情在内容区内各自滚动 */
-const CONTENT_CLASS = 'h-[min(90dvh,52rem)] max-md:left-0 max-md:top-0 max-md:h-dvh max-md:max-h-none max-md:w-full max-md:translate-x-0 max-md:translate-y-0 max-md:rounded-none max-md:border-0 max-md:pb-[env(safe-area-inset-bottom)] max-md:pt-[env(safe-area-inset-top)] max-md:[&>button:last-child]:size-11'
+// 全屏只改变弹窗几何，不重新挂载视图；窄屏默认铺满。
+const CONTENT_CLASS = 'h-[min(90dvh,52rem)] max-md:left-0 max-md:top-0 max-md:h-dvh max-md:max-h-none max-md:w-full max-md:translate-x-0 max-md:translate-y-0 max-md:rounded-none max-md:border-0 max-md:pb-[env(safe-area-inset-bottom)] max-md:pl-[env(safe-area-inset-left)] max-md:pr-[env(safe-area-inset-right)] max-md:pt-[env(safe-area-inset-top)]'
+const FULLSCREEN_CLASS = 'left-0 top-0 h-dvh max-h-none w-full translate-x-0 translate-y-0 rounded-none border-0 pb-[env(safe-area-inset-bottom)] pl-[env(safe-area-inset-left)] pr-[env(safe-area-inset-right)] pt-[env(safe-area-inset-top)]'
+const HEADER_BUTTON_CLASS = 'max-md:size-11'
+const EXECUTION_POLL_MS = 30_000
+const TASK_VIEWS = [
+  { id: 'board', label: '看板', icon: Columns3 },
+  { id: 'table', label: '表格', icon: Table2 },
+] as const
 
 interface MulticaTasksDialogProps {
   /** 地址栏请求的位置（弹窗挂载期间非 null）；详情只有在与当前生效 profile/版本一致时才会打开 */
@@ -68,6 +77,11 @@ export default function MulticaTasksDialog({
   const staleHandledRef = useRef<string | null>(null)
   const [staleNotice, setStaleNotice] = useState<string | null>(null)
   const [refreshing, setRefreshing] = useState(false)
+  const [fullscreen, setFullscreen] = useState(false)
+  const [view, setView] = useState<'board' | 'table'>('board')
+  const [tableVisited, setTableVisited] = useState(false)
+  const boardDragging = useRef(false)
+  const fullscreenButton = useRef<HTMLButtonElement>(null)
 
   // 关闭 / 切换账号：取消在飞请求并丢弃缓存。下次打开按当时生效的 profile 重新取数，
   // 旧 profile 或旧账号的任务不得经缓存复活（查询均消费 signal，卸载即中止请求）。
@@ -98,6 +112,29 @@ export default function MulticaTasksDialog({
   const profilesProblem = profiles.error ? taskFailure(profiles.error) : null
   const scope = useMemo(() => profiles.data ? resolveTaskScope(profiles.data) : null, [profiles.data])
   const profile = scope?.kind === 'ready' ? scope.profile : null
+  const executionProfile = profile?.enabled && profile.token_set && !profiles.isError
+    && (profile.kind !== 'platform_default' || viewerIsAdmin) ? profile : null
+  const execution = useQuery({
+    queryKey: multicaTasksQueryKey(ownerId, 'execution', profile?.id ?? '', profile?.revision ?? 0),
+    queryFn: executionProfile
+      ? ({ signal }) => superAssistantApi.multicaTaskExecution({ profile_id: executionProfile.id, revision: executionProfile.revision }, { signal })
+      : skipToken,
+    gcTime: 0,
+    staleTime: EXECUTION_POLL_MS,
+    retry: false,
+    refetchOnWindowFocus: false,
+    refetchOnReconnect: false,
+    refetchInterval: query => {
+      const problem = query.state.error && taskFailure(query.state.error)
+      return problem && (problem.kind === 'rate-limited' || problem.kind === 'forbidden'
+        || problem.kind === 'unconfigured' || problem.kind === 'source-changed') ? false : EXECUTION_POLL_MS
+    },
+    refetchIntervalInBackground: false,
+  })
+  const snapshot = executionProfile && !execution.isError ? execution.data : undefined
+  const readingExecution = !!executionProfile && execution.isPending && execution.isFetching
+  const executionState = useMemo(() => taskExecutionIndex(snapshot, readingExecution), [snapshot, readingExecution])
+  const handleDraggingChange = useCallback((dragging: boolean) => { boardDragging.current = dragging }, [])
 
   const requested = useMemo(() => profile ? resolveRequestedIssue(location, profile) : null, [location, profile])
   const detailIssueId = requested?.kind === 'detail' ? requested.issueId : null
@@ -161,11 +198,17 @@ export default function MulticaTasksDialog({
         setMoveNeedsRefresh(true)
         return
       }
-      // 只刷新受影响的两列，不假设任务会落在当前已加载的页内。
-      await Promise.all([submitted.from, target].map(status => queryClient.resetQueries({
-        queryKey: multicaTasksQueryKey(ownerId, 'tasks', submitted.profileId, submitted.revision, status),
-        exact: true,
-      })))
+      // 不假设任务会落在当前已加载的页内；待下次打开表格时按原筛选重读。
+      await Promise.all([
+        ...[submitted.from, target].map(status => queryClient.resetQueries({
+          queryKey: multicaTasksQueryKey(ownerId, 'tasks', submitted.profileId, submitted.revision, status),
+          exact: true,
+        })),
+        queryClient.invalidateQueries({
+          queryKey: multicaTasksQueryKey(ownerId, 'table', submitted.profileId, submitted.revision),
+          refetchType: 'none',
+        }),
+      ])
       if (isCurrentSource(submitted.profileId, submitted.revision)) toast.success('任务状态已在 Multica 保存')
     } catch (error) {
       if (!mounted.current) return
@@ -203,8 +246,8 @@ export default function MulticaTasksDialog({
     if (!previous || detailIssueId) return
     const opener = returnFocusRef.current
     returnFocusRef.current = null
-    if (opener?.isConnected) opener.focus()
-    else surfaceRef.current?.focus()
+    if (opener?.isConnected && !opener.closest('[inert]')) opener.focus({ preventScroll: true })
+    else surfaceRef.current?.focus({ preventScroll: true })
   }, [detailIssueId])
 
   const refresh = useCallback(async () => {
@@ -213,11 +256,16 @@ export default function MulticaTasksDialog({
     try {
       // 核对配置之后再刷新；详情保留现有内容，不能因重新读取而丢失评论草稿。
       const refreshed = await refetchProfiles()
-      if (refreshed.isError || !mounted.current) return
+      if (refreshed.isError || !refreshed.data || !mounted.current) return
+      const current = resolveTaskScope(refreshed.data)
+      if (current.kind !== 'ready') return
+      const { id, revision } = current.profile
       await Promise.all([
-        queryClient.resetQueries({ queryKey: multicaTasksQueryKey(ownerId, 'tasks') }, { throwOnError: true }),
-        queryClient.refetchQueries({ queryKey: multicaTasksQueryKey(ownerId, 'task'), type: 'active' }),
-        queryClient.resetQueries({ queryKey: multicaTasksQueryKey(ownerId, 'comments') }),
+        queryClient.resetQueries({ queryKey: multicaTasksQueryKey(ownerId, 'tasks', id, revision) }, { throwOnError: true }),
+        queryClient.invalidateQueries({ queryKey: multicaTasksQueryKey(ownerId, 'table', id, revision) }),
+        queryClient.refetchQueries({ queryKey: multicaTasksQueryKey(ownerId, 'execution', id, revision), type: 'active' }),
+        queryClient.refetchQueries({ queryKey: multicaTasksQueryKey(ownerId, 'task', id, revision), type: 'active' }),
+        queryClient.resetQueries({ queryKey: multicaTasksQueryKey(ownerId, 'comments', id, revision) }),
       ])
       if (mounted.current) setMoveNeedsRefresh(false)
     } catch {
@@ -297,34 +345,68 @@ export default function MulticaTasksDialog({
             />
           </div>
         )}
+        {!detailIssueId && (
+          <div className="flex shrink-0 items-center justify-between gap-2 border-b border-border px-3 py-2 sm:px-4">
+            <div role="group" aria-label="任务视图" className="inline-flex items-center gap-0.5 rounded-lg border border-border bg-muted p-0.5">
+              {TASK_VIEWS.map(({ id, label, icon: Icon }) => (
+                <Button key={id} type="button" size="sm" variant="ghost" aria-pressed={view === id}
+                  className={cn('gap-1.5', TASK_TOUCH_BUTTON, view === id && 'bg-card text-foreground shadow-sm hover:bg-card')}
+                  onClick={() => {
+                    if (writeInFlight.current || activeMove || boardDragging.current) return
+                    if (id === 'table') setTableVisited(true)
+                    setView(id)
+                  }}>
+                  <Icon size={15} aria-hidden="true" /> {label}
+                </Button>
+              ))}
+            </div>
+          </div>
+        )}
+        {!detailIssueId && notice}
         <div className="relative min-h-0 flex-1">
-          {/* 看板保持挂载（不可见、不可聚焦）：详情返回时已加载分页与横向/纵向滚动位置原样保留 */}
+          {/* 已访问的视图保持挂载，隐藏时不可聚焦，返回不丢分页和滚动位置。 */}
           <div
-            aria-hidden={!!detailIssueId}
-            inert={!!detailIssueId}
-            className={`absolute inset-0 flex flex-col ${detailIssueId ? 'invisible' : ''}`}
+            aria-hidden={!!detailIssueId || view !== 'board'}
+            inert={!!detailIssueId || view !== 'board'}
+            className={cn('absolute inset-0 flex flex-col', (detailIssueId || view !== 'board') && 'invisible')}
           >
             <MulticaTaskBoard
-              key={`${profile.id}:${profile.revision}`}
+              key={`${ownerId}:${profile.id}:${profile.revision}`}
               ownerId={ownerId}
               profile={profile}
               viewerIsAdmin={viewerIsAdmin}
               canWrite={canWrite}
               moveDisabled={!!activeMove || writing || refreshing || profiles.isFetching || moveNeedsRefresh}
+              executionState={executionState}
+              onDraggingChange={handleDraggingChange}
               onRequestMove={requestMove}
-              notice={notice}
               onOpenTask={(card, opener) => openTask(card.id, opener)}
               onRevalidateScope={() => refetchProfiles().then(() => undefined)}
               onOpenIntegrations={onOpenIntegrations}
             />
           </div>
+          {tableVisited && (
+            <div aria-hidden={!!detailIssueId || view !== 'table'} inert={!!detailIssueId || view !== 'table'}
+              className={cn('absolute inset-0 flex flex-col', (detailIssueId || view !== 'table') && 'invisible')}>
+              <MulticaTaskTable
+                key={`${ownerId}:${profile.id}:${profile.revision}`}
+                ownerId={ownerId}
+                profile={profile}
+                active={!detailIssueId && view === 'table'}
+                executionState={executionState}
+                onOpenTask={(card, opener) => openTask(card.id, opener)}
+                onRevalidateScope={() => void refresh()}
+              />
+            </div>
+          )}
           {detailIssueId && (
             <div className="absolute inset-0 flex flex-col">
               <MulticaTaskDetail
-                key={`${profile.id}:${profile.revision}:${detailIssueId}`}
+                key={`${ownerId}:${profile.id}:${profile.revision}:${detailIssueId}`}
                 ownerId={ownerId}
                 profile={profile}
                 issueId={detailIssueId}
+                backLabel={view === 'table' ? '返回表格' : '返回看板'}
                 onBack={() => { if (!writeInFlight.current) onLocationChange(TASKS_BOARD_LOCATION) }}
                 onOpenTask={issueId => openTask(issueId, null)}
                 onReload={() => void refresh()}
@@ -353,24 +435,43 @@ export default function MulticaTasksDialog({
         size="xwide"
         icon={<Kanban size={18} />}
         dismissible={!writing}
+        closeInActions
         headerAction={(
-          <Button type="button" size="icon" variant="ghost" className={TASK_TOUCH_BUTTON}
-            aria-label="刷新" title="刷新" loading={refreshing} disabled={writing || profiles.isLoading}
-            onClick={() => void refresh()} data-multica-tasks-refresh>
-            {!refreshing && <RefreshCw size={16} aria-hidden="true" />}
-          </Button>
+          <div className="flex items-center gap-1" role="group" aria-label="任务中心操作">
+            <Button type="button" size="icon" variant="ghost" className={HEADER_BUTTON_CLASS}
+              aria-label="刷新" title="刷新" loading={refreshing} disabled={writing || profiles.isLoading}
+              onClick={() => void refresh()} data-multica-tasks-refresh>
+              {!refreshing && <RefreshCw size={16} aria-hidden="true" />}
+            </Button>
+            <Button ref={fullscreenButton} type="button" size="icon" variant="ghost" className="hidden md:inline-flex"
+              aria-label={fullscreen ? '退出全屏' : '全屏'} title={fullscreen ? '退出全屏' : '全屏'} disabled={writing}
+              onClick={() => { if (!writeInFlight.current && !boardDragging.current) setFullscreen(value => !value) }}>
+              {fullscreen ? <Minimize size={16} aria-hidden="true" /> : <Maximize size={16} aria-hidden="true" />}
+            </Button>
+            <DialogClose asChild>
+              <Button type="button" size="icon" variant="ghost" className={HEADER_BUTTON_CLASS}
+                disabled={writing} aria-label="关闭" title="关闭">
+                <X size={16} aria-hidden="true" />
+              </Button>
+            </DialogClose>
+          </div>
         )}
         onClose={() => { if (!writeInFlight.current) onClose() }}
         onOpenAutoFocus={event => { event.preventDefault(); surfaceRef.current?.focus() }}
         onCloseAutoFocus={onCloseAutoFocus}
         onEscapeKeyDown={event => {
-          if (writeInFlight.current) { event.preventDefault(); return }
-          // 详情内 Esc 先回到看板（保留已加载分页），不直接关弹窗
-          if (!detailIssueId) return
-          event.preventDefault()
-          onLocationChange(TASKS_BOARD_LOCATION)
+          if (writeInFlight.current || activeMove || boardDragging.current) { event.preventDefault(); return }
+          if (detailIssueId) {
+            event.preventDefault()
+            onLocationChange(TASKS_BOARD_LOCATION)
+          } else if (fullscreen) {
+            event.preventDefault()
+            setFullscreen(false)
+            if (!fullscreenButton.current?.getClientRects().length) surfaceRef.current?.focus({ preventScroll: true })
+            else fullscreenButton.current.focus({ preventScroll: true })
+          }
         }}
-        contentClassName={CONTENT_CLASS}
+        contentClassName={fullscreen ? FULLSCREEN_CLASS : CONTENT_CLASS}
       >
         <div
           ref={surfaceRef}

@@ -423,6 +423,7 @@ interface MulticaTaskDetailProps {
   ownerId: string
   profile: MulticaProfile
   issueId: string
+  backLabel: string
   onBack: () => void
   /** 父任务/子任务跳转（同一弹窗内切换详情） */
   onOpenTask: (issueId: string) => void
@@ -434,7 +435,7 @@ interface MulticaTaskDetailProps {
 }
 
 /** 任务详情：占满弹窗内容区的完整阅读面；看板仍挂载在下方（不可见），返回时不丢已加载分页与滚动位置 */
-export default function MulticaTaskDetail({ ownerId, profile, issueId, onBack, onOpenTask, onReload, reloading, writing, commentActions }: MulticaTaskDetailProps) {
+export default function MulticaTaskDetail({ ownerId, profile, issueId, backLabel, onBack, onOpenTask, onReload, reloading, writing, commentActions }: MulticaTaskDetailProps) {
   const now = useMemo(() => new Date(), [])
   const scrollRef = useRef<HTMLDivElement>(null)
   // 详情打开（含子任务/父任务切换）时把焦点移到阅读区：打开它的卡片此刻已不可见，
@@ -457,7 +458,7 @@ export default function MulticaTaskDetail({ ownerId, profile, issueId, onBack, o
     <div className="flex min-h-0 flex-1 flex-col" data-testid="multica-task-detail">
       <div className="flex shrink-0 items-center gap-2 border-b border-border px-2 py-1.5 sm:px-3">
         <Button type="button" size="sm" variant="ghost" className={`h-10 ${TASK_TOUCH_BUTTON}`} onClick={onBack} disabled={writing} data-multica-tasks-back>
-          <ArrowLeft size={16} aria-hidden="true" /> 返回看板
+          <ArrowLeft size={16} aria-hidden="true" /> {backLabel}
         </Button>
         {openTarget && (
           <a
@@ -496,7 +497,7 @@ export default function MulticaTaskDetail({ ownerId, profile, issueId, onBack, o
             <MulticaTaskProblemAlert
               problem={problem}
               action={problem.kind === 'not-found'
-                ? { label: '返回看板', onClick: onBack }
+                ? { label: backLabel, onClick: onBack }
                 : configChanged
                   ? { label: '重新加载', onClick: onReload, loading: reloading }
                   : { label: '重试', onClick: () => void detail.refetch() }}

@@ -356,8 +356,9 @@ DELEGATES = {
     ),
     # 任务中心端点只挂在 multica.py 子路由（与多 profile 端点同约定，不经
     # router.py 再导出）；签名稳定性由 tests/super_assistant/
-    # test_multica_tasks.py 守卫。
+    # test_multica_tasks.py 与 test_multica_execution_status.py 守卫。
     "list_multica_tasks": ("multica_tasks", "list_tasks"),
+    "list_multica_task_execution_status": ("multica_tasks", "execution_status"),
     "get_multica_task": ("multica_tasks", "get_task"),
     "list_multica_task_comments": ("multica_tasks", "list_task_comments"),
     "update_multica_task_status": ("multica_tasks", "update_task_status"),
@@ -775,11 +776,12 @@ def test_super_assistant_openapi_matches_pre_extraction_baseline():
     }
     assert {path: set(value) for path, value in all_paths.items()
             if path.startswith(f"{prefix}/weknora/mcp-")} == weknora_operations
-    # multica 任务中心（multica.py 子路由）固定为 3 条 GET 读路径，加任务中心
-    # 仅有的两种写入：跨列改状态的 PATCH 与新增评论的 POST；它们留在下方
-    # 基线哈希内。
+    # multica 任务中心（multica.py 子路由）：4 条 GET 读路径（列表、静态的
+    # execution-status、详情、评论），加任务中心仅有的两种写入：跨列改状态的
+    # PATCH 与新增评论的 POST；它们留在下方基线哈希内。
     multica_task_operations = {
         f"{prefix}/multica/tasks": {"get"},
+        f"{prefix}/multica/tasks/execution-status": {"get"},
         f"{prefix}/multica/tasks/{{issue_id}}": {"get"},
         f"{prefix}/multica/tasks/{{issue_id}}/comments": {"get", "post"},
         f"{prefix}/multica/tasks/{{issue_id}}/status": {"patch"},
@@ -886,8 +888,13 @@ def test_super_assistant_openapi_matches_pre_extraction_baseline():
     # 新路径，multica.py 子路由）；卡片响应新增可空的 issue_revision。既有路由
     # OpenAPI 逐字节不变：剔除这 2 个操作后的哈希仍为 971e6f6a…（107 条路径 /
     # 137 个操作）。
-    assert len(paths) == 108
-    assert sum(len(item) for item in paths.values()) == 139
+    # 任务中心检索与执行状态：GET /multica/tasks 新增可选查询参数 q（原样转发
+    # 的上游原生身份搜索，最长 200），并新增 /multica/tasks/execution-status 的
+    # GET 共 1 个操作（1 条新路径，multica.py 子路由）。除这两条路径外既有路由
+    # OpenAPI 逐字节不变：剔除 /multica/tasks 与 /multica/tasks/execution-status
+    # 后的哈希为 b173809c…（107 条路径 / 138 个操作）。
+    assert len(paths) == 109
+    assert sum(len(item) for item in paths.values()) == 140
     assert hashlib.sha256(payload).hexdigest() == (
-        "3ecf5dc6a39460b0e2f0efc459556f5c234a2cdcc149f3354094196cb25b322c"
+        "f00b4bd01e2c6ddbea30c6e3cdb4bcfcd1ff75977780c56c800e1221d2591877"
     )

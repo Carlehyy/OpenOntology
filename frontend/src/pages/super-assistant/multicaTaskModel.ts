@@ -9,6 +9,8 @@ import type {
   MulticaTaskCard,
   MulticaTaskComment,
   MulticaTaskCommentsPage,
+  MulticaTaskExecutionSnapshot,
+  MulticaTaskExecutionStatus,
   MulticaTaskPage,
   MulticaTaskStatus,
 } from '@/api/superAssistant'
@@ -50,8 +52,8 @@ export function multicaTasksOwnerKey(ownerId: string) {
   return ['multica-tasks', ownerId] as const
 }
 
-/** ['multica-tasks', ownerId, group, profileId, revision, …]：group 为 profiles | tasks | task | comments */
-export function multicaTasksQueryKey(ownerId: string, group: 'profiles' | 'tasks' | 'task' | 'comments', ...rest: Array<string | number>) {
+/** ['multica-tasks', ownerId, group, profileId, revision, …] */
+export function multicaTasksQueryKey(ownerId: string, group: 'profiles' | 'tasks' | 'task' | 'comments' | 'table' | 'execution', ...rest: Array<string | number>) {
   return ['multica-tasks', ownerId, group, ...rest] as const
 }
 
@@ -387,10 +389,32 @@ export function resolveMulticaOpenUrl(
   return workspace ? { url: workspace, target: 'workspace' } : null
 }
 
+// ---------- 执行状态（与任务状态、负责人分开） ----------
+
+export type TaskExecutionState = MulticaTaskExecutionStatus | 'none' | 'pending' | 'unknown'
+
+const ACTIVE_EXECUTION_STATES = new Set<MulticaTaskExecutionStatus>([
+  'running', 'dispatched', 'queued', 'waiting_local_directory', 'deferred',
+])
+
+export function taskExecutionIndex(snapshot: MulticaTaskExecutionSnapshot | undefined, pending = false) {
+  const active = new Map<string, MulticaTaskExecutionStatus>()
+  let complete = Array.isArray(snapshot?.items) && snapshot.complete === true
+  for (const item of Array.isArray(snapshot?.items) ? snapshot.items : []) {
+    if (typeof item?.issue_id !== 'string' || !UUID_RE.test(item.issue_id) || !ACTIVE_EXECUTION_STATES.has(item.status)) {
+      complete = false
+      continue
+    }
+    active.set(item.issue_id.toLowerCase(), item.status)
+  }
+  const missing = complete ? 'none' : pending ? 'pending' : 'unknown'
+  return (issueId: string): TaskExecutionState => active.get(issueId.toLowerCase()) ?? missing
+}
+
 // ---------- 展示 ----------
 
 export function taskStatusLabel(card: Pick<MulticaTaskCard, 'status' | 'status_name'>): string {
-  return card.status_name?.trim() || TASK_STATUS_LABEL[card.status as MulticaTaskStatus] || card.status
+  return card.status_name?.trim() || (isMulticaTaskStatus(card.status) ? TASK_STATUS_LABEL[card.status] : card.status)
 }
 
 /** 负责人文案：有名字显示名字；已分配但姓名未能解析显示「已分配」（不与未分配混同）；未分配返回 null */

@@ -18,6 +18,16 @@
   都不阻断列表。
 - 只读路径在 ``daily_limit_stop_disabled`` 内调用上游：观察到日限额只
   上报 429，不 halting AutoLoop。
+- 列表可按 ``q`` 检索：它只是原样转发上游原生身份搜索（标题逐词匹配，或
+  整串是任务编号），与列筛选在上游同一个窗口内先合并再分页；网关不重新
+  实现搜索语义，列一致性校验与工作区归属校验照旧。
+- 执行状态只读 ``GET /api/agent-task-snapshot`` 一次，再按批用原生 ``ids``
+  读取证明每个活跃运行所指的任务确实在本工作区内且可见，绝不按卡片逐个
+  请求。只透出 ``{issue_id, status}``：没有任务或智能体 ID、时间与结果，也
+  没有快照随带的结局历史。``complete`` 仅在快照逐行有归属、每个活跃任务都
+  已确认、且凭据被证明是工作区 owner/admin（其余角色的快照会被上游静默按
+  智能体可见性过滤）时为 true；其余情况仍返回已证实的活动，但未出现的任务
+  只是未知，不是无运行。畸形或越界的响应是错误，不是部分结果。
 - 写入只有两条窄路径。``update_task_status`` 只向 ``PUT /api/issues/{id}``
   提交 ``status`` 与 ``expected_revision``；``create_task_comment`` 只提交
   ``content``。发出之前依次把关：平台角色为管理员或编辑者、生效来源是本人
@@ -48,6 +58,8 @@ from app.super_assistant.schemas import (
     MulticaTaskCommentOut,
     MulticaTaskCommentsOut,
     MulticaTaskDetailOut,
+    MulticaTaskExecutionItemOut,
+    MulticaTaskExecutionStatusOut,
     MulticaTaskLane,
     MulticaTaskPageOut,
 )
@@ -55,6 +67,9 @@ from app.super_assistant.schemas import (
 DEFAULT_PAGE_LIMIT = 25
 MAX_PAGE_LIMIT = 100
 COMMENTS_PAGE_SIZE = 25
+# The gateway's bound on the native identity search text. The pinned handler
+# caps nothing; the frontend input is bounded to the same number.
+MAX_QUERY_LENGTH = 200
 # Optional name reads never stack up to the client's default timeout: each one
 # is short and all of them together share one small budget per request.
 ENRICHMENT_TIMEOUT_SECONDS = 3.0
@@ -62,6 +77,22 @@ ENRICHMENT_BUDGET_SECONDS = 6.0
 # Project reads are per distinct project id (the task first, then its
 # children), never per child, and stop at this many.
 MAX_PROJECT_LOOKUPS = 3
+# The pinned snapshot's active half, ordered by lifecycle progress. ``deferred``
+# is active only as a wakeup retry. The snapshot can carry completed / failed
+# history. Cancelled, like those outcomes, is never active.
+EXECUTION_RANK = {
+    "deferred": 0, "queued": 1, "waiting_local_directory": 2, "dispatched": 3, "running": 4,
+}
+_TERMINAL_STATUSES = frozenset({"completed", "failed", "cancelled"})
+# Association reads: explicit Issue id sets in bounded batches, each one
+# ``ids`` read of at most 50 ids (the pinned window caps at 100 rows), and at
+# most four of them. A larger active set stays unconfirmed and is reported as
+# incomplete rather than read without bound.
+EXECUTION_IDS_BATCH = 50
+MAX_EXECUTION_ID_BATCHES = 4
+# The pinned snapshot silently drops every task of an agent the caller may not
+# view; only these workspace roles are proven to see all of them.
+SNAPSHOT_COMPLETE_ROLES = frozenset({"owner", "admin"})
 # The six native columns a task can be moved between, the same set the list
 # filters by. A task outside them (cancelled, a custom status) is not moved
 # by this contract, whichever end of the move it is on.
@@ -551,15 +582,22 @@ def list_tasks(
     profile_id: str,
     revision: int,
     status: str | None = None,
+    q: str | None = None,
     offset: int = 0,
     limit: int = DEFAULT_PAGE_LIMIT,
     is_admin: bool = False,
 ) -> MulticaTaskPageOut:
-    """One page of the workspace task list, newest first."""
+    """One page of the workspace task list, newest first.
+
+    ``q`` is the native identity search, trimmed; blank means no search. It is
+    not re-implemented here: upstream ANDs it with ``status`` before cutting
+    the window, so ``total`` and ``next_offset`` describe the filtered result,
+    and the lane and workspace checks below hold for every row kept.
+    """
     source = _resolve_source(db, owner_id, profile_id, revision, is_admin=is_admin)
     rows, total = _read(lambda: multica_client.list_issue_page(
         source.base_url, source.token, source.workspace_id,
-        status=status, offset=offset, limit=limit,
+        status=status, q=(q or "").strip() or None, offset=offset, limit=limit,
     ))
     verified = [row for row in rows if _belongs(source, row)]
     if status is not None and any(row.get("status") != status for row in verified):
@@ -676,6 +714,154 @@ def list_task_comments(
         items=items, next_before=page.next_before, next_before_id=page.next_before_id,
         truncated=page.truncated,
     )
+
+
+# ---------------------------------------------------------------------------
+# Execution status: one workspace-wide snapshot, never a read per card
+# ---------------------------------------------------------------------------
+
+
+def _snapshot_activity(
+    source: _Source, rows: list[dict[str, Any]],
+) -> tuple[dict[str, str], bool]:
+    """The strongest active state per Issue, and whether every row was accounted for.
+
+    An unaccounted row (a status this contract does not know, ``deferred``
+    without a wakeup, or a restricted row that still names an Issue) can be
+    neither projected nor dismissed: it keeps the view from being called
+    complete, and never hides the activity that is proven.
+    """
+    activity: dict[str, str] = {}
+    accounted = True
+    for row in rows:
+        if (_uuid(row.get("id")) is None
+                or row.get("workspace_id") != source.workspace_id
+                or not isinstance(row.get("status"), str)):
+            # Not a task of the bound workspace: nothing downstream may trust it.
+            raise _upstream_failed()
+        status = row["status"]
+        if status in _TERMINAL_STATUSES:
+            continue  # outcome history: never returned, never weighed
+        if status not in EXECUTION_RANK:
+            accounted = False
+            continue
+        issue_id = row.get("issue_id")
+        identity = None
+        if issue_id not in (None, ""):
+            identity = _uuid(issue_id)
+            if identity is None:
+                raise _upstream_failed()
+        restricted = row.get("restricted", False)
+        if restricted is not False:
+            # Multica clears the Issue linkage and omits wakeup_id on private
+            # rows. Only the recognizable redacted shape can be dismissed.
+            if restricted is not True or identity is not None:
+                accounted = False
+            continue
+        if status == "deferred" and not row.get("wakeup_id"):
+            accounted = False
+            continue
+        if identity is None:
+            continue  # a chat, autopilot or quick-create run names no Issue
+        if EXECUTION_RANK[status] > EXECUTION_RANK.get(activity.get(identity, ""), -1):
+            activity[identity] = status
+    return activity, accounted
+
+
+def _confirmed_issues(source: _Source, issue_ids: list[str]) -> tuple[set[str], bool]:
+    """Issues the native ``ids`` read proves to be in the bound workspace, and
+    whether the whole active set was covered inside the batch budget."""
+    confirmed: set[str] = set()
+    batches = [issue_ids[index:index + EXECUTION_IDS_BATCH]
+               for index in range(0, len(issue_ids), EXECUTION_IDS_BATCH)]
+    for batch in batches[:MAX_EXECUTION_ID_BATCHES]:
+        wanted = set(batch)
+        rows, _ = _read(lambda: multica_client.list_issue_page(
+            source.base_url, source.token, source.workspace_id,
+            offset=0, limit=MAX_PAGE_LIMIT, ids=batch,
+        ))
+        # Only a row naming a requested Issue of the bound workspace counts.
+        confirmed.update(
+            identity for row in rows
+            if (identity := _uuid(row.get("id"))) in wanted
+            and _belongs(source, row, expected_id=identity)
+        )
+    return confirmed, len(batches) <= MAX_EXECUTION_ID_BATCHES
+
+
+def _sees_all_agents(source: _Source, budget: _Budget) -> bool:
+    """Whether the snapshot is proven unfiltered for this very credential.
+
+    The pinned snapshot drops every task of an agent the caller may not view;
+    only a workspace owner or admin may view all of them. The role is read
+    from upstream alone: ``/api/me`` names the credential, the workspace
+    member list names that member's role. Anything short of both is unknown,
+    and no platform role is ever consulted.
+    """
+    me = _lookup(budget, lambda timeout: multica_client.fetch_me(
+        source.base_url, source.token, timeout=timeout,
+    ))
+    user_id = _uuid(me.get("id")) if isinstance(me, dict) else None
+    if user_id is None:
+        return False
+    rows = _lookup(budget, lambda timeout: multica_client.list_workspace_members(
+        source.base_url, source.token, source.workspace_id, timeout=timeout,
+    ))
+    if not isinstance(rows, list):
+        return False
+    return any(
+        _uuid(row.get("user_id")) == user_id and row.get("workspace_id") == source.workspace_id
+        and _text(row.get("role"), source.token) in SNAPSHOT_COMPLETE_ROLES
+        for row in rows
+    )
+
+
+def execution_status(
+    db: Session,
+    owner_id: str,
+    *,
+    profile_id: str,
+    revision: int,
+    is_admin: bool = False,
+) -> MulticaTaskExecutionStatusOut:
+    """Which Issues of the bound workspace have a proven active run, and
+    whether that answer is known to be complete.
+
+    One workspace-wide snapshot names every active run; each Issue it names
+    is then proven visible through bounded ``ids`` reads of the ordinary Issue
+    list, never one read per card. Only ``{issue_id, status}`` leaves: no task
+    or agent id, no timing, no result, and none of the outcome history the
+    snapshot carries beside the active rows.
+
+    ``complete`` is true only when the snapshot was fully accounted for, every
+    active Issue was confirmed inside the batch budget, and the credential is
+    proven to be a workspace owner or admin. Anything else still returns the
+    activity that is proven with ``complete`` false: an Issue missing from
+    ``items`` is then unknown, not idle. A malformed or foreign body is an
+    error, never a partial answer. The source is rechecked after the HTTP
+    window whether the reads succeeded or failed, so a source switched
+    mid-flight outranks both.
+    """
+    source = _resolve_source(db, owner_id, profile_id, revision, is_admin=is_admin)
+    try:
+        rows = _read(lambda: multica_client.list_agent_task_snapshot(
+            source.base_url, source.token, source.workspace_id,
+        ))
+        activity, accounted = _snapshot_activity(source, rows)
+        confirmed, covered = _confirmed_issues(source, list(activity))
+        # The caller's vantage can only matter once nothing else is incomplete.
+        complete = accounted and covered and confirmed == set(activity)
+        if complete:
+            complete = _sees_all_agents(source, _Budget())
+        result = MulticaTaskExecutionStatusOut(
+            items=[MulticaTaskExecutionItemOut(issue_id=issue_id, status=status)
+                   for issue_id, status in sorted(activity.items()) if issue_id in confirmed],
+            complete=complete,
+        )
+    finally:
+        # A change of source outranks whatever the reads answered or failed with.
+        _recheck_source(db, owner_id, source)
+    return result
 
 
 # ---------------------------------------------------------------------------

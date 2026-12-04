@@ -775,6 +775,30 @@ class MulticaTaskCommentsOut(BaseModel):
     truncated: bool
 
 
+# 任务卡片的执行状态：上游活跃任务状态的原名（钉扎 v0.11.0），不是按指派对象
+# 或所在列推断出来的显示态。deferred 仅指带 wakeup_id 的唤醒重试；快照中
+# 的 completed / failed 历史不透出，cancelled 也不属于活跃状态。
+MulticaTaskExecutionStatus = Literal[
+    "running", "dispatched", "waiting_local_directory", "queued", "deferred",
+]
+
+
+class MulticaTaskExecutionItemOut(BaseModel):
+    # GET /multica/tasks/execution-status 的一项：上游不可变 Issue UUID，以及该
+    # Issue 上进度最靠前的活跃运行状态。不含任务或智能体 ID、时间与结果。
+    issue_id: str
+    status: MulticaTaskExecutionStatus
+
+
+class MulticaTaskExecutionStatusOut(BaseModel):
+    # GET /multica/tasks/execution-status：整个生效来源一次读取，不按卡片请求。
+    items: list[MulticaTaskExecutionItemOut] = Field(default_factory=list)
+    # true 仅当上游快照被证明完整、每个活跃运行都已关联到本工作区内可见的任务，
+    # 且当前凭据是工作区 owner/admin：此时未出现在 items 里的任务可视为无活跃
+    # 运行。false 表示未出现的任务只能当作未知，不得当作无运行。
+    complete: bool
+
+
 class MulticaTaskErrorOut(BaseModel):
     # 任务中心读路径的错误体：{code, message}，不含上游原文与凭据
     code: str

@@ -41,10 +41,12 @@ export { errorText }
 // 薄封装 ui/dialog：统一配置域弹层的头部与尺寸语言；
 // 遮罩、Esc 关闭与焦点管理交给 Radix，不再自绘 fixed 弹层和焦点陷阱。
 // （外部集成弹层等同语言复用，故导出）
-export function DialogShell({ title, description, size = 'default', onClose, children, contentClassName, onOpenAutoFocus, onCloseAutoFocus, onEscapeKeyDown, onInteractOutside, icon, headerAction, dismissible, open = true }: {
+export function DialogShell({ title, description, size = 'default', onClose, children, contentClassName, onOpenAutoFocus, onCloseAutoFocus, onEscapeKeyDown, onInteractOutside, icon, headerAction, closeInActions = false, dismissible, open = true }: {
   title: string
   description?: string
   headerAction?: React.ReactNode
+  /** 操作组自带 DialogClose，不再为绝对定位关闭钮留空。 */
+  closeInActions?: boolean
   dismissible?: boolean
   size?: 'default' | 'large' | 'wide' | 'xwide'
   onClose: () => void
@@ -81,6 +83,7 @@ export function DialogShell({ title, description, size = 'default', onClose, chi
         onOpenAutoFocus={onOpenAutoFocus}
         onCloseAutoFocus={onCloseAutoFocus}
         dismissible={dismissible}
+        showCloseButton={!closeInActions}
         {...(!description ? { 'aria-describedby': undefined } : {})}
         {...(onEscapeKeyDown ? { onEscapeKeyDown } : {})}
         {...(onInteractOutside ? { onInteractOutside } : {})}
@@ -89,7 +92,7 @@ export function DialogShell({ title, description, size = 'default', onClose, chi
         <DialogHeader
           icon={icon}
           actions={headerAction}
-          className="mb-0 shrink-0 border-b border-[var(--color-border)] px-5 py-4 pr-14"
+          className={`mb-0 shrink-0 border-b border-[var(--color-border)] px-5 py-4 ${closeInActions ? 'pr-5' : 'pr-14'}`}
         >
           <div>
             <DialogTitle className="text-base font-semibold leading-6">{title}</DialogTitle>

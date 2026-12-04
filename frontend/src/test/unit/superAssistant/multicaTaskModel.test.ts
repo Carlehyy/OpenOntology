@@ -5,7 +5,7 @@ import {
   MULTICA_TASKS_QUERY_KEY, STALE_ISSUE_NOTICE, TASKS_BOARD_LOCATION, TASK_STATUSES, TASK_STATUS_LABEL,
   isMulticaTaskStatus, isTaskOverdue, mergeCommentPages, mergeTaskPages, multicaTasksLocation, multicaTasksOwnerKey, multicaTasksQueryKey,
   nextCommentCursor, nextTaskPageParam, resolveMulticaOpenUrl, resolveRequestedIssue, resolveTaskScope,
-  sameMulticaTasksLocation, taskAssigneeText, taskCardAssigneeText, taskDateOnly, taskFailure, taskIssueRevision,
+  sameMulticaTasksLocation, taskAssigneeText, taskCardAssigneeText, taskDateOnly, taskExecutionIndex, taskFailure, taskIssueRevision,
   taskPriorityLabel, taskPriorityTone, taskProjectText, taskStatusLabel,
   taskWriteFailure, writeMulticaTasksLocation, type MulticaTasksLocation,
 } from '../../../pages/super-assistant/multicaTaskModel.ts'
@@ -110,6 +110,42 @@ describe('resolveTaskScope / resolveRequestedIssue：按当前生效 profile 与
     assert.deepEqual(resolveRequestedIssue({ issueId: ISSUE_A, profileId: 'mp-custom-1', revision: 4 }, profile()), { kind: 'stale', reason: 'revision-changed' })
     // 同一 profile 的新版本才是当前数据源
     assert.equal(resolveRequestedIssue({ issueId: ISSUE_A, profileId: 'mp-custom-1', revision: 9 }, profile({ revision: 9 })).kind, 'detail')
+  })
+})
+
+describe('taskExecutionIndex：仅按任务 UUID 匹配执行快照', () => {
+  const issue = 'abcdef00-1111-4111-8111-111111111111'
+
+  it('已验证的执行记录只属于该任务，不改变其他任务的状态', () => {
+    const execution = taskExecutionIndex({
+      items: [{ issue_id: issue, status: 'running' }, { issue_id: ISSUE_A, status: 'queued' }],
+      complete: true,
+    })
+    assert.equal(execution(issue.toUpperCase()), 'running')
+    assert.equal(execution(ISSUE_A), 'queued')
+    assert.equal(execution(ISSUE_B), 'none')
+  })
+
+  it('部分快照保留已验证状态，缺失不能读作没有活动', () => {
+    const execution = taskExecutionIndex({ items: [{ issue_id: ISSUE_A, status: 'dispatched' }], complete: false })
+    assert.equal(execution(ISSUE_A), 'dispatched')
+    assert.equal(execution(ISSUE_B), 'unknown')
+    assert.equal(taskExecutionIndex(undefined)(ISSUE_A), 'unknown')
+    assert.equal(taskExecutionIndex(undefined, true)(ISSUE_A), 'pending')
+  })
+
+  it('等待目录或唤醒的任务有活动，但尚未运行', () => {
+    const execution = taskExecutionIndex({ items: [
+      { issue_id: ISSUE_A, status: 'waiting_local_directory' },
+      { issue_id: ISSUE_B, status: 'deferred' },
+    ], complete: true })
+    assert.equal(execution(ISSUE_A), 'waiting_local_directory')
+    assert.equal(execution(ISSUE_B), 'deferred')
+  })
+
+  it('无法识别的记录使缺失变为不可确认', () => {
+    const execution = taskExecutionIndex({ items: [{ issue_id: 'not-an-issue', status: 'running' }], complete: true })
+    assert.equal(execution(ISSUE_A), 'unknown')
   })
 })
 

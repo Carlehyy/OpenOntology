@@ -728,11 +728,19 @@ export interface MulticaTaskCard {
   updated_at?: string | null
 }
 
-/** 某状态列的一页：offset 游标，next_offset 为 null 表示没有下一页 */
+/** 任务列表的一页：offset 游标，next_offset 为 null 表示没有下一页 */
 export interface MulticaTaskPage {
   items: MulticaTaskCard[]
   total: number
   next_offset: number | null
+}
+
+export type MulticaTaskExecutionStatus = 'running' | 'dispatched' | 'queued' | 'waiting_local_directory' | 'deferred'
+
+export interface MulticaTaskExecutionSnapshot {
+  items: Array<{ issue_id: string; status: MulticaTaskExecutionStatus }>
+  /** 只有完整快照才能据缺失判断任务没有可见的活动执行。 */
+  complete: boolean
 }
 
 /** 任务详情（GET /super-assistant/multica/tasks/{issue_id}） */
@@ -776,7 +784,9 @@ export interface MulticaTaskSource {
 }
 
 export interface MulticaTaskListQuery extends MulticaTaskSource {
-  status: MulticaTaskStatus
+  status?: MulticaTaskStatus
+  /** Multica 原生标题或编号搜索，在分页之前执行。 */
+  q?: string
   offset?: number
   /** 默认 25，上限 100 */
   limit?: number
@@ -1205,14 +1215,14 @@ export const superAssistantApi = {
     apiClientV2.get<MulticaWorkspacesResult>(`/super-assistant/multica/profiles/${id}/workspaces`),
 
   // ---- 任务中心（后端按当前生效配置和版本做来源与权限校验）----
-  /** 某状态列的一页；limit 默认 25、上限 100。结构化错误（detail.code）：
+  /** 某状态列或表格的一页；limit 默认 25、上限 100。结构化错误（detail.code）：
    *  409 MULTICA_TASK_SOURCE_CHANGED / MULTICA_TASKS_UNCONFIGURED、403 MULTICA_TASKS_FORBIDDEN、
    *  429 MULTICA_TASK_RATE_LIMIT、502 MULTICA_TASK_UPSTREAM_ERROR */
   multicaTasks: (query: MulticaTaskListQuery, config?: { signal?: AbortSignal }) => {
-    const { profile_id, revision, status, offset, limit } = query
+    const { profile_id, revision, status, q, offset, limit } = query
     return apiClientV2.get<MulticaTaskPage>('/super-assistant/multica/tasks', {
       params: {
-        profile_id, revision, status,
+        profile_id, revision, status, q: q?.trim() || undefined,
         offset: Math.max(0, offset ?? 0),
         limit: Math.min(Math.max(1, limit ?? 25), 100),
       },
@@ -1220,6 +1230,12 @@ export const superAssistantApi = {
       timeout: MULTICA_TASK_TIMEOUT_MS,
     })
   },
+  multicaTaskExecution: (source: MulticaTaskSource, config?: { signal?: AbortSignal }) =>
+    apiClientV2.get<MulticaTaskExecutionSnapshot>('/super-assistant/multica/tasks/execution-status', {
+      params: source,
+      signal: config?.signal,
+      timeout: MULTICA_TASK_TIMEOUT_MS,
+    }),
   /** 任务详情；404 MULTICA_TASK_NOT_FOUND 表示任务不存在或当前配置无权查看 */
   multicaTask: (issueId: string, source: MulticaTaskSource, config?: { signal?: AbortSignal }) =>
     apiClientV2.get<MulticaTaskDetail>(`/super-assistant/multica/tasks/${encodeURIComponent(issueId)}`, {

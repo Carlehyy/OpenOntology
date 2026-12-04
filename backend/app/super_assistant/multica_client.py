@@ -7,6 +7,7 @@ multica 官方 CLI/API 约定一致：PAT Bearer + 工作区级 X-Workspace-ID�
 from __future__ import annotations
 
 import re
+from collections.abc import Sequence
 from dataclasses import dataclass
 from datetime import datetime
 from typing import Any
@@ -215,8 +216,11 @@ def _call(
     return data
 
 
-def fetch_me(base_url: str, token: str) -> dict[str, Any]:
-    data = _call("GET", base_url, token, "/api/me")
+def fetch_me(
+    base_url: str, token: str, *, timeout: float = _TIMEOUT_SECONDS,
+) -> dict[str, Any]:
+    """The credential's own user (``id``, ``name`` ...), never a workspace role."""
+    data = _call("GET", base_url, token, "/api/me", timeout=timeout)
     return data if isinstance(data, dict) else {}
 
 
@@ -652,17 +656,29 @@ def list_issue_page(
     workspace_id: str,
     *,
     status: str | None = None,
+    q: str | None = None,
+    ids: Sequence[str] = (),
     offset: int = 0,
     limit: int = 25,
 ) -> tuple[list[dict[str, Any]], int]:
     """Read one ``created_at DESC, id DESC`` window with the filtered total.
 
     The pinned list handler caps ``limit`` at 100 server-side and matches
-    ``status`` as an exact key. Offset pages carry no snapshot token.
+    ``status`` as an exact key. ``q`` is the native identity search (each
+    whitespace-separated word must appear in the title, or the whole query is
+    an identifier / bare issue number). ``ids`` restricts the window to an
+    explicit Issue id set and is sent only when non-empty: upstream, a
+    present-but-empty ``ids`` is an empty window while an absent one is no
+    restriction at all. Every filter is ANDed before the window is cut, so
+    ``total`` counts the filtered rows. Offset pages carry no snapshot token.
     """
-    params = {"offset": str(offset), "limit": str(limit), "sort": "created_at", "direction": "desc"}
+    params: dict[str, Any] = {"offset": str(offset), "limit": str(limit), "sort": "created_at", "direction": "desc"}
     if status:
         params["status"] = status
+    if q:
+        params["q"] = q
+    if ids:
+        params["ids"] = ",".join(ids)
     data = _call("GET", base_url, token, "/api/issues", workspace_id=workspace_id, params=params)
     total = data.get("total") if isinstance(data, dict) else None
     if (not isinstance(data, dict) or not isinstance(data.get("issues"), list)
@@ -680,6 +696,24 @@ def list_issue_children(
     if not isinstance(data, dict) or not isinstance(data.get("issues"), list):
         raise MulticaRequestError("multica 子任务响应缺少 issues", outcome="failed")
     return _object_rows(data, "issues")
+
+
+def list_agent_task_snapshot(
+    base_url: str, token: str, workspace_id: str,
+) -> list[dict[str, Any]]:
+    """Read ``GET /api/agent-task-snapshot``: a bare array of task rows.
+
+    The pinned handler answers every active task of each agent the caller may
+    view, plus each such agent's most recent completed/failed task, with no
+    envelope, total, cursor or cap. A body that is not an array of objects is
+    a contract failure: nothing may be concluded from it. Rows carry sensitive
+    fields (results, errors, paths, tokens); callers read ``id``, ``status``,
+    ``workspace_id``, ``issue_id``, ``restricted`` and ``wakeup_id`` only.
+    """
+    data = _call("GET", base_url, token, "/api/agent-task-snapshot", workspace_id=workspace_id)
+    if not isinstance(data, list) or any(not isinstance(item, dict) for item in data):
+        raise MulticaRequestError("multica 执行快照响应不是任务数组", outcome="failed")
+    return data
 
 
 @dataclass(frozen=True)

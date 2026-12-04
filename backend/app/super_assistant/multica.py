@@ -32,6 +32,7 @@ from app.super_assistant.schemas import (
     MulticaTaskCommentsOut,
     MulticaTaskDetailOut,
     MulticaTaskErrorOut,
+    MulticaTaskExecutionStatusOut,
     MulticaTaskLane,
     MulticaTaskPageOut,
     MulticaTaskStatusUpdate,
@@ -273,18 +274,58 @@ def list_multica_tasks(
     profile_id: str = Query(min_length=1, max_length=64),
     revision: int = Query(ge=1),
     status: MulticaTaskLane | None = Query(None),
+    q: str | None = Query(
+        None, max_length=multica_tasks.MAX_QUERY_LENGTH,
+        description="原生身份搜索：标题逐词匹配，或完整任务标识/编号；留空表示不搜索，与 status 在上游合并后再分页",
+    ),
     offset: int = Query(0, ge=0),
     limit: int = Query(multica_tasks.DEFAULT_PAGE_LIMIT, ge=1, le=multica_tasks.MAX_PAGE_LIMIT),
     db: Session = Depends(get_db),
     current_user: User = Depends(get_current_user),
 ) -> MulticaTaskPageOut:
-    """任务中心：按状态分页列出当前生效来源的任务卡片（最新优先）。"""
+    """任务中心：按状态分页列出当前生效来源的任务卡片（最新优先）。
+
+    可选 ``q`` 只做原样转发的上游原生搜索：与 ``status`` 在同一个上游窗口内
+    先合并再分页，因此 ``total`` 与 ``next_offset`` 描述的是筛选后的结果。
+    """
     response.headers["Cache-Control"] = "no-store"
     try:
         return multica_tasks.list_tasks(
             db, current_user.id,
-            profile_id=profile_id, revision=revision, status=status,
+            profile_id=profile_id, revision=revision, status=status, q=q,
             offset=offset, limit=limit, is_admin=current_user.role == "admin",
+        )
+    except multica_tasks.MulticaTaskError as exc:
+        raise _task_http_error(exc) from exc
+
+
+# 静态路径必须先于 /multica/tasks/{issue_id} 注册：否则 execution-status 会被
+# 当作 issue_id 进入 UUID 校验并以 422 收场。
+@router.get(
+    "/multica/tasks/execution-status",
+    response_model=MulticaTaskExecutionStatusOut,
+    responses={code: _TASK_ERROR_RESPONSES[code] for code in (403, 409, 429, 502)},
+)
+def list_multica_task_execution_status(
+    response: Response,
+    profile_id: str = Query(min_length=1, max_length=64),
+    revision: int = Query(ge=1),
+    db: Session = Depends(get_db),
+    current_user: User = Depends(get_current_user),
+) -> MulticaTaskExecutionStatusOut:
+    """任务中心：当前生效来源下每个任务的原生执行状态（整个来源一次读取）。
+
+    只返回 ``{issue_id, status}`` 与 ``complete``。status 是上游活跃状态的原名
+    （running / dispatched / waiting_local_directory / queued / deferred），不是按
+    指派对象或所在列推断的。``complete`` 为 true 仅当凭据是工作区 owner/admin、
+    快照已完整核对，且其中涉及可见任务的活跃运行均已确认归属。否则未出现在
+    items 里的任务只能视为未知。
+    """
+    response.headers["Cache-Control"] = "no-store"
+    try:
+        return multica_tasks.execution_status(
+            db, current_user.id,
+            profile_id=profile_id, revision=revision, is_admin=current_user.role == "admin",
         )
     except multica_tasks.MulticaTaskError as exc:
         raise _task_http_error(exc) from exc
