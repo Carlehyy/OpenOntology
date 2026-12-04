@@ -102,7 +102,7 @@ interface MemoryMockHooks {
   /** 列表：省略 items 时按 query 筛选、排除 forgotten 并分页 */
   list: (call: number) => { delayMs?: number; items?: Fixture[] }
   /** 按 ID 详情：省略 source 时取请求到达时刻的状态快照（延迟只推迟响应到达） */
-  detail: (call: number, id: string) => { delayMs?: number; abort?: boolean; hang?: boolean; source?: Fixture }
+  detail: (call: number, id: string) => { delayMs?: number; waitFor?: Promise<void>; abort?: boolean; hang?: boolean; source?: Fixture }
   search: (call: number, query: string) => {
     delayMs?: number
     abort?: boolean
@@ -221,6 +221,7 @@ async function mockMemoryApi(page: Page, initial: { sources?: Fixture[]; setting
       // 快照取自请求到达时刻：延迟返回的正是受理前的旧状态
       const source = behavior.source ? { ...behavior.source } : state.sources.find(item => item.id === id)
       if (behavior.delayMs) await sleep(behavior.delayMs)
+      if (behavior.waitFor) await behavior.waitFor
       if (behavior.hang) return
       if (behavior.abort) return route.abort('connectionfailed')
       return source ? json(route, source) : notFound(route, '记忆来源不存在')
@@ -597,16 +598,19 @@ test('遗忘受理：立即撤下引用它的旧召回项并重查同一查询�
   // 受理后的第一次重查：服务端索引尚未更新，仍返回引用该来源的旧命中；
   // 终态之后的重查才不再返回
   memory.hooks.search = call => ({ result: { items: call >= 3 ? [items[2]] : items } })
+  let releaseStaleDetail!: () => void
+  const staleDetailGate = new Promise<void>(resolve => { releaseStaleDetail = resolve })
+  let releaseForgottenDetail!: () => void
+  const forgottenDetailGate = new Promise<void>(resolve => { releaseForgottenDetail = resolve })
   let src2DetailCalls = 0
   memory.hooks.detail = (_call, id) => {
     if (id !== 'src-2') return {}
     src2DetailCalls += 1
-    if (src2DetailCalls === 1) return { delayMs: 1500 }
-    if (src2DetailCalls === 2) {
-      // 跟踪轮询拿到后台核实的终态：正文已清除
-      return { source: memorySourceFixture({ id: 'src-2', status: 'forgotten', content: '', updated_at: later(20) }) }
+    if (src2DetailCalls === 1) return { waitFor: staleDetailGate }
+    return {
+      waitFor: forgottenDetailGate,
+      source: memorySourceFixture({ id: 'src-2', status: 'forgotten', content: '', updated_at: later(20) }),
     }
-    return {}
   }
 
   await page.goto('/#/super-assistant')
@@ -614,38 +618,45 @@ test('遗忘受理：立即撤下引用它的旧召回项并重查同一查询�
   await runRecall(page, '部署')
   await expect(page.getByTestId('memory-recall-item')).toHaveCount(3)
 
-  // 发出一个慢的详情请求（受理前的 synced 快照，1.5s 后才到达）；
-  // 列表已带来这条来源的快照，详情立即可见，慢请求只在后台重验
   const first = page.locator('article[data-testid="memory-recall-item"]', { hasText: '部署安排已整理' })
-  await first.getByRole('button', { name: '查看来源 1' }).click()
   const detail = page.getByTestId('memory-source-detail')
-  await expect(detail.getByTestId('memory-source-status-synced')).toHaveText('已处理')
-
-  // 受理前就在列表卡上直接忘记
   const card = page.locator('article[data-testid="memory-source-item"]', { hasText: '已整理好本周的部署安排' })
-  await card.getByTestId('memory-source-forget').click()
-  await page.getByRole('dialog', { name: '忘记此来源' }).getByRole('button', { name: '忘记' }).click()
-  await expect(page.getByText('已提交忘记请求')).toBeVisible()
-  expect(memory.calls.deletes).toEqual(['src-2'])
+  try {
+    // 先截住受理前发出的详情请求。列表已带来快照，详情仍立即可见。
+    await first.getByRole('button', { name: '查看来源 1' }).click()
+    await expect.poll(() => memory.calls.details).toEqual(['src-2'])
+    await expect(detail.getByTestId('memory-source-status-synced')).toHaveText('已处理')
+    await card.getByTestId('memory-source-forget').click()
+    await page.getByRole('dialog', { name: '忘记此来源' }).getByRole('button', { name: '忘记' }).click()
+    await expect(page.getByText('已提交忘记请求')).toBeVisible()
+    expect(memory.calls.deletes).toEqual(['src-2'])
 
-  // 受理即撤下：两条引用该来源的召回项立刻消失，只剩无关的一条
-  await expect(page.getByTestId('memory-recall-item')).toHaveCount(1)
-  // 详情脱离召回项单独保留：显示遗忘中与「正在确认」，绝不提示已忘记
-  await expect(detail.getByTestId('memory-source-status-forgetting')).toBeVisible()
-  await expect(detail.getByTestId('memory-source-track-waiting')).toBeVisible()
-  await expect(card.getByTestId('memory-source-status-forgetting')).toBeVisible()
-  await expect(page.getByText('来源已遗忘')).toHaveCount(0)
-  await expect(detail.getByTestId('memory-source-detail-forget')).toHaveCount(0)
+    // 受理即撤下：两条引用该来源的召回项立刻消失，只剩无关的一条
+    await expect(page.getByTestId('memory-recall-item')).toHaveCount(1)
+    // 详情脱离召回项单独保留，显示遗忘中与「正在确认」
+    await expect(detail.getByTestId('memory-source-status-forgetting')).toBeVisible()
+    await expect(detail.getByTestId('memory-source-track-waiting')).toBeVisible()
+    await expect(card.getByTestId('memory-source-status-forgetting')).toBeVisible()
+    await expect(page.getByText('来源已遗忘')).toHaveCount(0)
+    await expect(detail.getByTestId('memory-source-detail-forget')).toHaveCount(0)
 
-  // 重查同一已提交查询（服务端此刻仍返回旧命中，前端按 tombstone 过滤）
-  await expect.poll(() => memory.calls.searches).toEqual(['部署', '部署'])
-  await expect(page.getByTestId('memory-recall-item')).toHaveCount(1)
+    // 重查同一已提交查询（服务端此刻仍返回旧命中，前端按 tombstone 过滤）
+    await expect.poll(() => memory.calls.searches).toEqual(['部署', '部署'])
+    await expect(page.getByTestId('memory-recall-item')).toHaveCount(1)
 
-  // 受理前发出的详情响应（synced）此刻迟到：列表卡与详情都不得回到「已处理」
-  await page.waitForTimeout(2000)
-  await expect(card.getByTestId('memory-source-status-synced')).toHaveCount(0)
-  await expect(detail.getByTestId('memory-source-status-synced')).toHaveCount(0)
-  await expect(card.getByTestId('memory-source-status-forgetting')).toBeVisible()
+    // 等轮询也已发出，再先送达旧快照，最后放行轮询的终态响应。
+    await expect.poll(() => memory.calls.details).toEqual(['src-2', 'src-2'])
+    const staleResponse = page.waitForResponse(response => response.request().method() === 'GET'
+      && new URL(response.url()).pathname === '/api/v2/super-assistant/memory/sources/src-2')
+    releaseStaleDetail()
+    expect(await (await staleResponse).json()).toMatchObject({ data: { id: 'src-2', status: 'synced' } })
+    await expect(card.getByTestId('memory-source-status-forgetting')).toBeVisible()
+    await expect(detail.getByTestId('memory-source-status-forgetting')).toBeVisible()
+    await expect(page.getByTestId('memory-recall-item')).toHaveCount(1)
+  } finally {
+    releaseStaleDetail()
+    releaseForgottenDetail()
+  }
 
   // 按 ID 跟踪到后台核实的终态后才提示「已遗忘」：来源移出列表，召回再查一轮
   await expect(page.getByText('来源已遗忘')).toBeVisible({ timeout: 10_000 })
