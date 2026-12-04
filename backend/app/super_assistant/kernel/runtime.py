@@ -20,7 +20,10 @@ from app.model_configs.llm_gateway import strip_think_content
 from app.model_configs.selector import llm_call_kwargs, select_llm_model_config
 from app.shared.database import SessionLocal
 from app.super_assistant import delegation, provider
+from app.super_assistant.engines import BUILTIN
 from app.super_assistant.models import SuperAssistantConversation
+
+from .external_engine import process_external_run
 
 from .contracts import CallOutcome, CallStatus, ContractError, RunStatus
 from .context import ContextCandidate, ContextPackPlanner, ContextTier, SourceRef
@@ -303,12 +306,25 @@ async def process_execution_message(payload: dict) -> None:
     """
     run_id = _run_id(payload)
     db = SessionLocal()
-    token = None
     try:
         run = db.scalar(select(ExecutionRun).where(ExecutionRun.id == run_id).with_for_update())
         terminal = {s.value for s in {RunStatus.CANCELLED, RunStatus.EXPIRED, RunStatus.COMPLETED, RunStatus.FAILED}}
         if run is None or run.status in terminal:
             db.rollback(); return
+        if run.execution_engine != BUILTIN:
+            # The external lifecycle takes its own, short Run transactions.
+            db.rollback()
+        else:
+            await _process_builtin_run(db, run, run_id, payload, terminal)
+            return
+    finally:
+        db.close()
+    await process_external_run(run_id)
+
+
+async def _process_builtin_run(db, run, run_id: str, payload: dict, terminal: set[str]) -> None:
+    token = None
+    try:
         if run.status not in {RunStatus.QUEUED.value, RunStatus.ACTIVE.value}:
             db.rollback(); return
         policy = _policy_for_run(run)
@@ -502,8 +518,6 @@ async def process_execution_message(payload: dict) -> None:
             _persist_waiting_state(db, run, turn, step, {"kind": "resume", "reason": "max_steps"}, token); db.commit()
     except Exception as exc:
         db.rollback(); logger.exception("kernel Run %s execution failed", run_id); _mark_run_failed(run_id, exc, expected_token=token)
-    finally:
-        db.close()
 
 
 def _resolve_external_connector(db, run: ExecutionRun, call: ExecutionCall):

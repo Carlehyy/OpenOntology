@@ -41,3 +41,11 @@ def test_kernel_persists_cancellation_and_external_reconciliation_facts():
     assert {"cancel_reason", "cancel_deadline"} <= set(run.columns.keys())
     assert {"provider_event_id", "evidence_ref"} <= set(call.columns.keys())
     assert "target_ref" in inbox.columns.keys()
+
+
+def test_kernel_run_keeps_its_engine_model_without_a_foreign_key():
+    import_all_models()
+    run = Base.metadata.tables["super_assistant_execution_runs"]
+    assert {"execution_engine", "engine_config_revision", "engine_model_config_id"} <= set(run.columns.keys())
+    # A finished Run's audit must survive the deletion of its model entry.
+    assert "engine_model_config_id" not in {column.name for column in run.foreign_keys}

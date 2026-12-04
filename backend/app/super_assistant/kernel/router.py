@@ -14,10 +14,11 @@ from sqlalchemy.orm import Session
 from app.shared.database import SessionLocal
 
 from app.deps import get_current_user, get_db
+from app.super_assistant.engines import BUILTIN, list_engines
 from app.super_assistant.kernel.contracts import CancelReason, ContractError
 from app.super_assistant.kernel.models import Approval, Artifact, ExecutionCall, ExecutionCommand, ExecutionDispatchOutbox, ExecutionEvent, ExecutionRun, InboxItem
-from app.super_assistant.kernel.schemas import ApprovalDecisionRequest, CancelRunRequest, ControlRunRequest, CreateRunRequest, InputRequest, RetryRunRequest, RunAccepted, RunSummary, RunView
-from app.super_assistant.kernel.store import IdempotencyConflict, QuestionStateError, VersionConflict, append_event, append_input, cancel_run, control_run, create_run, record_command
+from app.super_assistant.kernel.schemas import ApprovalDecisionRequest, CancelRunRequest, ControlRunRequest, CreateRunRequest, ExecutionEngineView, InputRequest, RetryRunRequest, RunAccepted, RunSummary, RunView
+from app.super_assistant.kernel.store import EngineModelUnavailable, EngineRunInProgress, EngineUnavailable, IdempotencyConflict, QuestionStateError, VersionConflict, append_event, append_input, cancel_run, control_run, create_run, record_command
 from app.super_assistant.kernel.artifacts import artifact_is_expired, validate_object_storage_ref, verify_artifact
 from app.shared.storage import get_storage_service
 from app.super_assistant.kernel.outbox import replay_dead_once
@@ -122,6 +123,12 @@ def _inbox_view(db: Session, run_id: str, owner_id, item: InboxItem) -> dict:
     return view
 
 
+@router.get("/execution-engines", response_model=list[ExecutionEngineView], response_model_exclude_unset=True)
+def get_execution_engines(db: Session = Depends(get_db)):
+    # Unset fields are left out, so the builtin entry never advertises models.
+    return list_engines(db)
+
+
 @router.post(
     "/conversations/{conversation_id}/runs",
     response_model=RunAccepted,
@@ -154,6 +161,15 @@ def create_kernel_run(
     except IdempotencyConflict as exc:
         db.rollback()
         raise HTTPException(status_code=409, detail="idempotency_conflict") from exc
+    except EngineRunInProgress as exc:
+        db.rollback()
+        raise HTTPException(status_code=409, detail=str(exc)) from exc
+    except EngineUnavailable as exc:
+        db.rollback()
+        raise HTTPException(status_code=503, detail=str(exc)) from exc
+    except EngineModelUnavailable as exc:
+        db.rollback()
+        raise HTTPException(status_code=503, detail=str(exc)) from exc
     except ContractError as exc:
         db.rollback()
         raise HTTPException(status_code=422, detail=str(exc)) from exc
@@ -175,6 +191,7 @@ def get_kernel_run(run_id: str, db: Session = Depends(get_db), user=Depends(get_
         run_id=run.id, conversation_id=run.conversation_id, status=run.status,
         wait_reason=run.wait_reason, version=run.version, execution_version=run.execution_version,
         goal=run.goal, deadline=run.deadline, binding_snapshot=binding,
+        assistant_text=run.engine_text, assistant_text_seq=run.engine_text_seq,
         current_inbox=[_inbox_view(db, run.id, user.id, item) for item in inbox],
         calls=[_call_view(db, run.id, user.id, c) for c in calls],
         artifacts=[{"artifact_id": a.id, "kind": a.kind, "mime_type": a.mime_type, "size": a.size, "checksum": a.checksum, "status": a.status, "business_status": a.business_status} for a in artifacts],
@@ -201,6 +218,8 @@ def retry_kernel_run(
     source = db.scalar(select(ExecutionRun).where(ExecutionRun.id == run_id, ExecutionRun.owner_id == user.id).with_for_update())
     if source is None:
         raise HTTPException(status_code=404, detail="run not found")
+    if source.execution_engine != BUILTIN:
+        raise HTTPException(status_code=409, detail="engine_retry_unsupported")
     if source.status != "failed":
         raise HTTPException(status_code=409, detail="only failed Run can retry")
     if source.version != expected_version:
@@ -500,6 +519,7 @@ def stream_kernel_events(
     # The request dependency session must not remain pinned for the lifetime
     # of an SSE subscription.  Each short poll uses a fresh session and the
     # blocking SQL work is moved off the event loop.
+    owner_id = user.id
     db.rollback()
 
     def read_batch():
@@ -516,7 +536,7 @@ def stream_kernel_events(
             else:
                 calls = session.scalars(select(ExecutionCall).where(ExecutionCall.run_id == current_run.id).order_by(ExecutionCall.call_index)).all()
                 inbox = session.scalars(select(InboxItem).where(InboxItem.run_id == current_run.id, InboxItem.status.in_(("pending", "claimed"))).order_by(InboxItem.priority, InboxItem.id)).all()
-                artifacts = session.scalars(select(Artifact).where(Artifact.run_id == current_run.id, Artifact.owner_id == user.id).order_by(Artifact.id)).all()
+                artifacts = session.scalars(select(Artifact).where(Artifact.run_id == current_run.id, Artifact.owner_id == owner_id).order_by(Artifact.id)).all()
                 try:
                     binding = json.loads(current_run.binding_snapshot_ref) if current_run.binding_snapshot_ref else {}
                 except json.JSONDecodeError:
@@ -527,10 +547,15 @@ def stream_kernel_events(
                     "version": current_run.version, "execution_version": current_run.execution_version,
                     "goal": current_run.goal, "deadline": current_run.deadline,
                     "binding_snapshot": binding,
-                    "current_inbox": [_inbox_view(session, current_run.id, user.id, i) for i in inbox],
-                    "calls": [_call_view(session, current_run.id, user.id, c) for c in calls],
+                    "current_inbox": [_inbox_view(session, current_run.id, owner_id, i) for i in inbox],
+                    "calls": [_call_view(session, current_run.id, owner_id, c) for c in calls],
                     "artifacts": [{"artifact_id": a.id, "kind": a.kind, "mime_type": a.mime_type, "size": a.size, "checksum": a.checksum, "status": a.status, "business_status": a.business_status} for a in artifacts],
                 }}
+                if current_run.execution_engine != BUILTIN:
+                    snapshot["run"].update(
+                        assistant_text=current_run.engine_text,
+                        assistant_text_seq=current_run.engine_text_seq,
+                    )
             return snapshot, events
         finally:
             session.close()

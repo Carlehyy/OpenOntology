@@ -74,6 +74,10 @@ dependencies = [
   "sqlglot==30.30.0",
 ]
 
+[project.optional-dependencies]
+# This is the agent runtime, not a model API client. It is opt-in for the pilot.
+dsh = ["deepseek-harness-sdk==0.2.3a3", "deepseek-harness-runtime-bin==0.2.3a3"]
+
 [dependency-groups]
 dev = [
   "pytest==8.3.3",

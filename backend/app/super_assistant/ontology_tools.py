@@ -16,7 +16,7 @@ from sqlalchemy.orm import Session
 
 from app.models.user import User
 from app.ontologies.agent_runtime.assistant_facade import (
-    FacadeError, build_query_request, catalog_object_types,
+    FacadeError, authorize_external_read, build_query_request, catalog_object_types,
     confirmation_status, current_release_map, decide_confirmation,
     execute_confirmation, prepare_action, query, query_page, structure,
     confirmation_owner_lookup, reconcile_confirmation,

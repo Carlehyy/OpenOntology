@@ -123,4 +123,66 @@ describe('kernel run event reducer', () => {
     ])
     assert.equal(result.run?.current_inbox[0]?.approval, null)
   })
+
+  describe('assistant.delta（DSH 实时回复）', () => {
+    const dshSnapshot: KernelRunView = {
+      ...snapshot,
+      execution_version: 'dsh.v1',
+      assistant_text: '',
+      assistant_text_seq: null,
+    }
+    const reduceDsh = (events: KernelRunEvent[]) => events.reduce(
+      reduceKernelRunEvent,
+      projectionFromSnapshot(dshSnapshot),
+    )
+
+    it('appends deltas in seq order and tracks assistant_text_seq', () => {
+      const result = reduceDsh([
+        { id: 'run-1:1', event: 'assistant.delta', data: { attempt_id: 'a1', delta_seq: 1, text_offset: 0, delta: '你好' } },
+        { id: 'run-1:2', event: 'assistant.delta', data: { attempt_id: 'a1', delta_seq: 2, text_offset: 2, delta: '，世界' } },
+      ])
+      assert.equal(result.run?.assistant_text, '你好，世界')
+      assert.equal(result.run?.assistant_text_seq, 2)
+    })
+
+    it('ignores replayed deltas already covered by the snapshot assistant_text_seq', () => {
+      const ahead: KernelRunView = { ...dshSnapshot, assistant_text: '你好', assistant_text_seq: 1 }
+      const result = [
+        { id: 'run-1:1', event: 'assistant.delta', data: { attempt_id: 'a1', delta_seq: 1, text_offset: 0, delta: '你好' } } as KernelRunEvent,
+        { id: 'run-1:2', event: 'assistant.delta', data: { attempt_id: 'a1', delta_seq: 2, text_offset: 2, delta: '，世界' } } as KernelRunEvent,
+      ].reduce(reduceKernelRunEvent, projectionFromSnapshot(ahead))
+      assert.equal(result.run?.assistant_text, '你好，世界')
+      assert.equal(result.run?.assistant_text_seq, 2)
+    })
+
+    it('ignores deltas whose text_offset falls inside the accumulated text (snapshot leads replay)', () => {
+      const result = reduceDsh([
+        { id: 'run-1:1', event: 'assistant.delta', data: { attempt_id: 'a1', delta_seq: 1, text_offset: 0, delta: '重复段' } },
+        // text_offset 落在已积累文本之内：即便 seq 更大也按重放丢弃
+        { id: 'run-1:2', event: 'assistant.delta', data: { attempt_id: 'a1', delta_seq: 2, text_offset: 0, delta: '重放段' } },
+        { id: 'run-1:3', event: 'assistant.delta', data: { attempt_id: 'a1', delta_seq: 3, text_offset: 3, delta: '新段' } },
+      ])
+      assert.equal(result.run?.assistant_text, '重复段新段')
+      assert.equal(result.run?.assistant_text_seq, 3)
+    })
+
+    it('replaces assistant text wholesale on run.snapshot', () => {
+      const result = reduceDsh([
+        { id: 'run-1:1', event: 'assistant.delta', data: { attempt_id: 'a1', delta_seq: 1, text_offset: 0, delta: '局部' } },
+        { id: 'run-1:2', event: 'run.snapshot', data: { run: { ...dshSnapshot, assistant_text: '权威全文', assistant_text_seq: 2 } } },
+        { id: 'run-1:3', event: 'assistant.delta', data: { attempt_id: 'a1', delta_seq: 3, text_offset: 4, delta: '！' } },
+      ])
+      assert.equal(result.run?.assistant_text, '权威全文！')
+      assert.equal(result.run?.assistant_text_seq, 3)
+    })
+
+    it('counts text_offset in Unicode code points, not UTF-16 units', () => {
+      const result = reduceDsh([
+        { id: 'run-1:1', event: 'assistant.delta', data: { attempt_id: 'a1', delta_seq: 1, text_offset: 0, delta: '𝌆𠮷' } },
+        // 两个 astral 码点：UTF-16 length=4，码点 length=2；offset=2 是紧跟其后，不得被误判为重放
+        { id: 'run-1:2', event: 'assistant.delta', data: { attempt_id: 'a1', delta_seq: 2, text_offset: 2, delta: 'A' } },
+      ])
+      assert.equal(result.run?.assistant_text, '𝌆𠮷A')
+    })
+  })
 })

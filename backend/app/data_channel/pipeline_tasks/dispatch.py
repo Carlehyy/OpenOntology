@@ -39,6 +39,7 @@ ASSISTANT_EVAL_AUTOPILOT_SUBJECT = "assistant_evaluation.autopilot.cycle"
 TASK_INSTANCES_CONTROL_SUBJECT = "task_instances.control"
 EXECUTION_STREAM = "SA_EXECUTION_V1"
 EXECUTION_RUN_SUBJECT = "sa.execution.run.*"
+EXECUTION_DSH_SUBJECT = "sa.execution.dsh.*"
 EXECUTION_CALL_SUBJECT = "sa.execution.call.*"
 EXECUTION_RECONCILE_SUBJECT = "sa.execution.reconcile"
 EXECUTION_DLQ_SUBJECT = "sa.execution.dlq"
@@ -108,7 +109,8 @@ async def ensure_execution_stream(js) -> None:
 
     config = StreamConfig(
         name=EXECUTION_STREAM,
-        subjects=[EXECUTION_RUN_SUBJECT, EXECUTION_CALL_SUBJECT, EXECUTION_RECONCILE_SUBJECT, EXECUTION_DLQ_SUBJECT],
+        subjects=[EXECUTION_RUN_SUBJECT, EXECUTION_CALL_SUBJECT, EXECUTION_RECONCILE_SUBJECT,
+                  EXECUTION_DLQ_SUBJECT, EXECUTION_DSH_SUBJECT],
         retention=RetentionPolicy.WORK_QUEUE,
         max_age=7 * 24 * 3600,
         duplicate_window=10 * 60,

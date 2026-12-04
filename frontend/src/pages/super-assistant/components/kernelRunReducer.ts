@@ -33,6 +33,12 @@ function asString(value: unknown): string | null {
   return typeof value === 'string' && value.length > 0 ? value : null
 }
 
+/** 累计输出的码点长度：assistant.delta 的 text_offset 以 Unicode 码点计，
+ *  不能直接与 JS 字符串的 UTF-16 length 比较 */
+function codePointLength(value: string): number {
+  return Array.from(value).length
+}
+
 /** 审批摘要（kernel Approval 出参）：缺 approval_id 视为旧负载，返回 null */
 function parseApprovalSummary(value: unknown): KernelApprovalSummary | null {
   const record = value && typeof value === 'object' && !Array.isArray(value)
@@ -216,6 +222,23 @@ export function reduceKernelRunEvent(
             }, 'artifact_id'),
           }
         }
+      }
+      break
+    }
+    case 'assistant.delta': {
+      // DSH 实时回复增量：data.delta 为追加文本。快照可能领先重放游标——
+      // 事件 seq 不大于快照 assistant_text_seq（已含在累计文本里）或
+      // text_offset 落在已积累文本之内（码点比较）的都是重放，不得重复拼接。
+      const delta = typeof data.delta === 'string' ? data.delta : ''
+      if (!delta) break
+      const snapshotSeq = typeof run.assistant_text_seq === 'number' ? run.assistant_text_seq : null
+      if (seq !== null && snapshotSeq !== null && seq <= snapshotSeq) break
+      const current = run.assistant_text ?? ''
+      if (typeof data.text_offset === 'number' && data.text_offset < codePointLength(current)) break
+      next = {
+        ...run,
+        assistant_text: current + delta,
+        assistant_text_seq: seq ?? snapshotSeq,
       }
       break
     }

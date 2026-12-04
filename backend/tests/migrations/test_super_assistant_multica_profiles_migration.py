@@ -340,8 +340,9 @@ def test_web_url_migration_rerun_and_round_trip(tmp_path, monkeypatch):
             db_path,
         )
 
-    # 重复执行：已保存的值不被覆盖，解析不出的行保持 NULL 且迁移不中止
-    command.upgrade(cfg, "head")
+    # 此夹具只有 Multica 相关表，退回版本标记后单独回放 0155。
+    command.stamp(cfg, "0154_multica_profiles")
+    command.upgrade(cfg, "0155_multica_profile_web_url")
     assert web_urls() == [
         ("http://api.example.com:8080/v1", "https://web.example.test:9443"),
         ("not a url", None),
@@ -350,8 +351,8 @@ def test_web_url_migration_rerun_and_round_trip(tmp_path, monkeypatch):
     # 降级丢弃手填值；再次升级只回填得出 origin 的行
     command.downgrade(cfg, "0154_multica_profiles")
     assert "web_url" not in _columns(db_path, _PROFILES)
-    command.upgrade(cfg, "head")
-    assert _version(db_path) == LATEST_HEAD
+    command.upgrade(cfg, "0155_multica_profile_web_url")
+    assert _version(db_path) == "0155_multica_profile_web_url"
     assert web_urls() == [
         ("http://api.example.com:8080/v1", "http://api.example.com:8080"),
         ("not a url", None),
@@ -604,6 +605,4 @@ def test_0155_is_in_the_single_head_chain(tmp_path, monkeypatch):
     cfg = _alembic_config(_backend(), tmp_path / "head-check.db")
     scripts = ScriptDirectory.from_config(cfg)
     assert scripts.get_heads() == [LATEST_HEAD]
-    # 0156（AutoLoop 路由策略版本）接在 0155 之后；确切 head 由
-    # super_assistant/autoloop/test_routing_policy_migration.py 钉住。
     assert "0155_multica_profile_web_url" in {item.revision for item in scripts.walk_revisions()}

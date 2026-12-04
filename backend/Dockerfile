@@ -20,7 +20,13 @@ ENV UV_COMPILE_BYTECODE=1 \
     PATH="/app/.venv/bin:$PATH"
 
 COPY pyproject.toml uv.lock ./
-RUN uv sync --frozen --no-dev --no-install-project
+# Only deployments opting into the DSH engine need its runtime wheel.
+ARG SUPER_ASSISTANT_DSH_BUILD=0
+RUN if [ "$SUPER_ASSISTANT_DSH_BUILD" = 1 ]; then \
+      uv sync --frozen --no-dev --no-install-project --extra dsh; \
+    else \
+      uv sync --frozen --no-dev --no-install-project; \
+    fi
 # 助手评估（OpenJudge）：py-openjudge 声明的全量依赖（pandas<3 / openai>=2.8 /
 # nltk / sklearn / dashscope 等）与平台既有锁定版本冲突，但其评分器子集在运行时
 # 只需要 loguru/pydantic/tqdm/openai 等轻量包。因此以 --no-deps 安装本体，

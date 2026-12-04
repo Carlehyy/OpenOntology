@@ -117,9 +117,8 @@ def test_0156_is_in_the_single_head_chain_and_the_revision_is_self_contained():
     cfg = config("sqlite://")
     scripts = ScriptDirectory.from_config(cfg)
     assert scripts.get_heads() == [LATEST_HEAD]
-    # 0157（平台唯一记忆模型）接在 0156 之后；确切 head 由
-    # migrations/test_hindsight_memory_model_migration.py 钉住。
-    assert scripts.get_revision(LATEST_HEAD).down_revision == REVISION
+    # 0157（平台唯一记忆模型）接在 0156 之后。
+    assert scripts.get_revision("0157_memory_model_setting").down_revision == REVISION
     assert scripts.get_revision(REVISION).down_revision == PARENT
     # The frozen definition never imports application models.
     source = PATH.read_text(encoding="utf-8")

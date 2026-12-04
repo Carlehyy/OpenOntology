@@ -751,15 +751,10 @@ async def test_run_subscribes_each_subject_with_own_durable(
         return FakeNC()
 
     monkeypatch.setattr(nats_module, "connect", fake_connect)
+    monkeypatch.delenv("TASK_INSTANCES_EXECUTOR", raising=False)
+    monkeypatch.delenv("TASK_INSTANCES_CONTROL_EXCLUDE", raising=False)
 
-    run_task = asyncio.ensure_future(executor.run())
-    deadline = time.monotonic() + 5
-    while time.monotonic() < deadline and len(subscriptions) < 21:
-        await asyncio.sleep(0.02)
-    executor.request_shutdown()
-    await asyncio.wait_for(run_task, timeout=5)
-
-    assert [(subject, durable) for subject, durable, _s, _c in subscriptions] == [
+    expected = [
         ("pipeline.task.execute", "pipeline-executor"),
         ("task.pipeline.run", "pipeline-run-executor"),
         ("task.dataset.import", "dataset-import-executor"),
@@ -780,11 +775,21 @@ async def test_run_subscribes_each_subject_with_own_durable(
         ("sa.execution.run.*", "sa-kernel-v1"),
         ("sa.execution.call.*", "sa-call-v1"),
         ("sa.execution.reconcile", "sa-reconciler-v1"),
+        ("sa.execution.dsh.*", "sa-dsh-v1"),
         ("sa.plugin.reply.*", "sa-plugin-reply-v1"),
-        ]
+    ]
+
+    run_task = asyncio.ensure_future(executor.run())
+    deadline = time.monotonic() + 5
+    while time.monotonic() < deadline and len(subscriptions) < len(expected):
+        await asyncio.sleep(0.02)
+    executor.request_shutdown()
+    await asyncio.wait_for(run_task, timeout=5)
+
+    assert [(subject, durable) for subject, durable, _s, _c in subscriptions] == expected
     assert all(stream == "PIPELINE_TASKS" for _s, _d, stream, _c in subscriptions[:17])
-    assert all(stream == "SA_EXECUTION_V1" for _s, _d, stream, _c in subscriptions[17:20])
-    assert subscriptions[20][2] == "SA_PLUGIN_RUNNER_V1"
+    assert all(stream == "SA_EXECUTION_V1" for _s, _d, stream, _c in subscriptions[17:-1])
+    assert subscriptions[-1][2] == "SA_PLUGIN_RUNNER_V1"
     # ack_wait=60s 与 20s 续约间隔配套；max_deliver 不设上限（-1）——
     # 丢一条 kernel 派发消息等于 Run 挂死到 deadline，瞬时故障靠 nak
     # delay=5s 退避而不是丢弃兜底。

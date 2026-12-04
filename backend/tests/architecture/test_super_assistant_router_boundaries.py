@@ -786,11 +786,24 @@ def test_super_assistant_openapi_matches_pre_extraction_baseline():
     }
     assert {path: set(value) for path, value in all_paths.items()
             if path.startswith(f"{prefix}/multica/tasks")} == multica_task_operations
+    engine_path = f"{prefix}/execution-engines"
+    assert set(all_paths[engine_path]) == {"get"}
+    assert all_paths[engine_path]["get"]["security"]
+    # 超级助手 DSH 执行引擎接入模型管理：目录响应为纯增量字段
+    # compatible_model_config_ids（DSH 项必带、可为空数组；builtin 项省略），
+    # 既有 key/label/requires_ontology 与必填集合不变，路径与操作不变。
+    engine_view = app.openapi()["components"]["schemas"]["ExecutionEngineView"]
+    assert set(engine_view["required"]) == {"key", "label", "requires_ontology"}
+    assert set(engine_view["properties"]) == {"key", "label", "requires_ontology", "compatible_model_config_ids"}
+    assert engine_view["properties"]["compatible_model_config_ids"]["anyOf"] == [
+        {"items": {"type": "string"}, "type": "array"}, {"type": "null"},
+    ]
     paths = {
         path: value
         for path, value in all_paths.items()
         if path.startswith(prefix) and path not in memory_operations
         and path not in autoloop_operations and path not in weknora_operations
+        and path != engine_path
     }
     payload = json.dumps(
         paths,

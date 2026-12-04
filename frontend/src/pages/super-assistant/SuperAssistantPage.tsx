@@ -5,15 +5,20 @@ import { Sender } from '@ant-design/x'
 import { ConfigProvider, theme as antdTheme } from 'antd'
 import {
   ArrowDown, Brain, Check, Clock, Cpu, Layers3, List, ListChecks, Loader2, Megaphone, Menu, Mic, Monitor, MoreHorizontal, Network, Paperclip, Pencil, Plug,
-  ScrollText, Send, Settings2, Square, SquareKanban, X,
+  ScrollText, Send, Settings2, Square, SquareKanban, X, Zap,
 } from 'lucide-react'
 
-import { modelApi } from '@/api/ontologies'
+import { modelApi, ontologyApi } from '@/api/ontologies'
 import {
+  BUILTIN_ENGINE_KEY,
+  DSH_ENGINE_KEY,
+  conversationExecutionEngine,
   superAssistantApi,
   superAssistantBrowserApi,
   type AssistantTool,
+  type ExecutionEngine,
   type KaneoIntegration,
+  type KernelRunStatus,
   type MulticaConfig,
   type SuperConversation,
   type SuperConversationFile,
@@ -90,9 +95,26 @@ import { readCachedDrafts, writeCachedDrafts } from './draftCache'
 import { buildConversationExportFilename } from './exportFilename'
 import { resolveWeKnoraEntryUrl, resolveWeKnoraWebUrl } from './weknoraUrl'
 import { resolveNativeWebUrl } from './webEntryUrl'
-import type { ModelConfig } from '@/types/ontology'
+import type { ModelConfig, OntologyListItem } from '@/types/ontology'
 import TicketFormModal from '@/components/tickets/TicketFormModal'
 import ConversationRenameDialog from './components/ConversationRenameDialog'
+import { projectionFromSnapshot, reduceKernelRunEvent, type KernelRunProjection } from './components/kernelRunReducer'
+import {
+  KERNEL_RUN_TERMINAL_STATUSES,
+  dshAssistantRow,
+  dshModelChoiceState,
+  dshModelErrorText,
+  dshOverlayMessageId,
+  dshRunMessageStatus,
+  dshTerminalFallbackRow,
+  dshWaitReasonText,
+  errorDetailCode,
+  findActiveKernelRun,
+  mergeDshServerMessages,
+  selectDshCompatibleModels,
+  stripDshTempMessages,
+  type DshOverlayMeta,
+} from './dshConversation'
 import type { AssistantConfigTab } from './components/AssistantConfiguration'
 
 const ATTACH_ACCEPT = '.csv,.xlsx,.xls,.json,.xml,.pdf,.docx,.doc,.pptx,.ppt,.md,.txt'
@@ -118,6 +140,18 @@ interface StreamBuffer {
   status: SuperMessage['status']
   tokenUsage: Record<string, number>
   thinkingRound: number | null
+}
+
+/** DSH 活跃 Run 的订阅控制器：一会话最多一个；换会话/刷新后按 run_id 重入续订。
+ *  事件投影复用 kernel.v1 reducer（assistant.delta 按 seq/text_offset 去重累加）。 */
+interface DshRunController {
+  runId: string
+  conversationId: string
+  createdAt: string
+  abort: AbortController
+  projection: KernelRunProjection
+  lastEventId?: string
+  disposed: boolean
 }
 
 /** super_assistant 是「对话首选」偏好标记而非后台用途；仅带它的配置仍面向用户可选 */
@@ -178,8 +212,23 @@ export default function SuperAssistantPage() {
   // 未落地新会话视图（selectedId 为 null）待生效的模型选择：会话尚未落库，
   // 无 PATCH 可发，暂存到懒建/首发时刻随请求携带；切回已落地会话即失效
   const [pendingModelId, setPendingModelId] = useState<string | null>(null)
+  // 执行引擎目录（GET execution-engines）：加载失败静默降级为仅 builtin，
+  // 与 DSH 未启用的部署同表现；引擎仅在新建会话时选择，落地后只读展示
+  const [engines, setEngines] = useState<ExecutionEngine[]>([])
+  // 目录请求是否已收口（成功或失败）：DSH 会话模型下拉区分「加载中」与「不可用」
+  const [enginesLoaded, setEnginesLoaded] = useState(false)
+  // 未落地新会话视图待生效的引擎与绑定本体：随懒建请求携带
+  const [pendingEngine, setPendingEngine] = useState<string>(BUILTIN_ENGINE_KEY)
+  const [pendingOntologyId, setPendingOntologyId] = useState<string | null>(null)
+  // 可访问本体目录（DSH 绑定选择与既有 DSH 会话的徽标名称展示共用）
+  const [ontologies, setOntologies] = useState<OntologyListItem[]>([])
+  const [ontologiesLoading, setOntologiesLoading] = useState(false)
+  const [ontologiesFailed, setOntologiesFailed] = useState(false)
   const [messages, setMessages] = useState<SuperMessage[]>([])
   const [models, setModels] = useState<ModelConfig[]>([])
+  // 原始启用 LLM 集合（未做 usage-tags 过滤/全集回退）：DSH 会话模型下拉
+  // 按引擎目录的 compatible_model_config_ids 从这里过滤；builtin 用上面的 models
+  const [rawLlmModels, setRawLlmModels] = useState<ModelConfig[]>([])
   const [skills, setSkills] = useState<SuperSkill[]>([])
   const [servers, setServers] = useState<SuperMcpServer[]>([])
   const [tools, setTools] = useState<AssistantTool[]>([])
@@ -363,6 +412,12 @@ export default function SuperAssistantPage() {
   selectedIdRef.current = selectedId
   queuedByConvRef.current = queuedByConv
   const streamsRef = useRef(new Map<string, StreamBuffer>())
+  // DSH 活跃 Run 订阅控制器：按会话隔离；卸载/删除会话时中止
+  const dshControllersRef = useRef(new Map<string, DshRunController>())
+  // DSH 提交在途守卫：Run 接受前服务端尚未投影用户消息，轮询不得覆盖乐观行
+  const dshSubmittingRef = useRef(new Set<string>())
+  // 排队追问派发引用：终态收口与提交互相调用，经 ref 解开循环依赖
+  const dispatchDshRef = useRef<(message: string, conversationId: string) => Promise<void>>(async () => {})
   // 轮询在飞守卫：上一次同步未返回时不并发发起下一次
   const syncingRef = useRef(false)
   // 输入草稿按会话缓存：多会话来回切换时未发送的内容不丢失；
@@ -510,6 +565,7 @@ export default function SuperAssistantPage() {
         // 流水线专用配置不进会话下拉；全部被排除时回退全集，
         // 避免 tagging 不全的部署直接变成「无可用模型」
         const llmModels = modelResult.value.filter(model => model.config_type === 'llm' && model.enabled !== false)
+        setRawLlmModels(llmModels)
         setModels(llmModels.some(isConversationSelectableModel)
           ? llmModels.filter(isConversationSelectableModel)
           : llmModels)
@@ -550,6 +606,17 @@ export default function SuperAssistantPage() {
       // 切回正在流式生成的会话：服务端的 streaming 占位消息叠加本地缓冲续看。
       // 无占位消息说明服务端尚未落库本次流式（新建会话首条）——保留本地临时视图，
       // 流结束后 send 的 finally 会重新拉取对齐。
+      // DSH 会话：服务端在 Run 完成前只投影用户消息，活跃 Run 的实时文本
+      // 以本地 overlay 行追加呈现（控制器存在即活跃）。
+      const dshController = dshControllersRef.current.get(selectedId)
+      if (dshController) {
+        setMessages(mergeDshServerMessages(
+          data,
+          streamsRef.current.get(selectedId),
+          { conversationId: selectedId, createdAt: dshController.createdAt },
+        ))
+        return
+      }
       const buffer = streamsRef.current.get(selectedId)
       const merged = mergeServerMessages(data, buffer)
       if (!merged) return
@@ -622,6 +689,23 @@ export default function SuperAssistantPage() {
       ])
       setConversations(current => sameConversationList(current, serverConversations) ? current : serverConversations)
       if (!serverMessages || selectedIdRef.current !== conversationId) return
+      if (conversationId && dshSubmittingRef.current.has(conversationId)) {
+        // DSH 提交在途：服务端尚未投影用户消息，保留乐观行，下个周期再对齐
+        return
+      }
+      // DSH 会话：活跃 Run 的实时文本以本地 overlay 行追加（服务端完成前不落助手占位）
+      if (conversationId && conversationExecutionEngine(
+        serverConversations.find(item => item.id === conversationId),
+      ) === DSH_ENGINE_KEY) {
+        const dshController = dshControllersRef.current.get(conversationId)
+        const mergedRows = mergeDshServerMessages(
+          serverMessages,
+          streamsRef.current.get(conversationId),
+          dshController ? { conversationId, createdAt: dshController.createdAt } : null,
+        )
+        setMessages(current => sameMessageList(current, mergedRows) ? current : mergedRows)
+        return
+      }
       const buffer = streamsRef.current.get(conversationId as string)
       const merged = mergeServerMessages(serverMessages, buffer)
       if (!merged) return
@@ -754,6 +838,371 @@ export default function SuperAssistantPage() {
   }, [])
 
   const selectedConversation = conversations.find(item => item.id === selectedId) || null
+  const selectedEngine = conversationExecutionEngine(selectedConversation)
+  const dshEngineSelectable = engines.some(item => item.key === DSH_ENGINE_KEY)
+  /** 未落地新会话视图已选 DSH：随懒建请求携带引擎与本体 */
+  const dshComposing = selectedId === null && pendingEngine === DSH_ENGINE_KEY
+  /** 当前输入域按 DSH 语义呈现：仅文本，模型走 DSH 兼容目录（复用会话模型下拉） */
+  const dshInputActive = dshComposing || selectedEngine === DSH_ENGINE_KEY
+  const engineLabelFor = (key: string) => engines.find(item => item.key === key)?.label
+    ?? (key === DSH_ENGINE_KEY ? 'DeepSeek Harness' : '平台默认')
+  const boundOntologyId = dshComposing ? pendingOntologyId : selectedConversation?.execution_ontology_id ?? null
+  const boundOntologyName = boundOntologyId
+    ? ontologies.find(item => item.id === boundOntologyId)?.name ?? null
+    : null
+
+  // ---- DSH 会话模型管理（复用头部「会话模型」下拉）----
+  // 可选集 = 原始启用 LLM 集合 ∩ 引擎目录 compatible_model_config_ids：
+  // 不做 builtin 的 usage-tags 过滤/全集回退，也没有默认模型回落——DSH 必须
+  // 显式选择；目录未就绪/未含 DSH 时集合为空（下拉给出加载中/不可用状态）。
+  const dshEngineEntry = engines.find(item => item.key === DSH_ENGINE_KEY) ?? null
+  const dshCompatibleModelIds = dshEngineEntry?.compatible_model_config_ids ?? null
+  const dshModels = useMemo(
+    () => selectDshCompatibleModels(rawLlmModels, dshCompatibleModelIds),
+    [rawLlmModels, dshCompatibleModelIds],
+  )
+  /** 最新合格模型 id 快照：排队追问派发前的本地校验（finishDshController 读取） */
+  const dshEligibleModelIdsRef = useRef<ReadonlySet<string>>(new Set())
+  dshEligibleModelIdsRef.current = new Set(dshModels.map(model => model.id))
+  /** 当前生效的 DSH 模型选择：未落地视图用待生效选择，已落地会话用绑定模型 */
+  const dshBoundModelId = dshComposing ? pendingModelId : selectedConversation?.model_config_id ?? null
+  const dshModelChoice = dshModelChoiceState(dshBoundModelId, dshModels)
+  const dshSelectedModel = dshModelChoice === 'eligible'
+    ? dshModels.find(model => model.id === dshBoundModelId)
+    : undefined
+  /** DSH 发送就绪：模型合格；新建视图还需已绑定本体 */
+  const dshSendReady = dshModelChoice === 'eligible' && (!dshComposing || !!pendingOntologyId)
+  /** DSH 会话模型下拉的触发器占位：区分「目录加载中 / 已绑定但不可用 /
+   *  引擎无兼容模型 / 待选择」四种如实状态 */
+  const dshModelPlaceholder = !enginesLoaded
+    ? '正在加载模型…'
+    : dshModelChoice === 'unavailable'
+      ? '模型不可用，请重选'
+      : dshModels.length === 0
+        ? '暂无兼容模型'
+        : '选择模型'
+
+  // ---- DSH（DeepSeek Harness）Run 订阅与派发 ----
+  // 与旧聊天流并行：POST /conversations/{id}/runs（幂等键同值入头与体）建立 Run，
+  // 服务端按会话选引擎；实时回复经 run 事件流（assistant.delta，快照带累计
+  // assistant_text/assistant_text_seq），取消走 run cancel（If-Match + 幂等键），
+  // 绝不把输入发进旧 chat 端点。
+
+  /** 把控制器当前投影同步进会话流式缓冲与聊天视图（未选中会话只更新缓冲） */
+  const syncDshControllerState = useCallback((controller: DshRunController) => {
+    const run = controller.projection.run
+    if (!run) return
+    const buffer = streamsRef.current.get(controller.conversationId)
+    if (!buffer) return
+    buffer.content = run.assistant_text ?? ''
+    buffer.status = dshRunMessageStatus(run.status)
+    if (selectedIdRef.current !== controller.conversationId) return
+    const meta: DshOverlayMeta = { conversationId: controller.conversationId, createdAt: controller.createdAt }
+    setMessages(current => {
+      const cleaned = stripDshTempMessages(current)
+      const index = cleaned.findIndex(item => item.id === buffer.messageId)
+      if (index < 0) return [...cleaned, dshAssistantRow(buffer, meta)]
+      const next = cleaned.slice()
+      next[index] = dshAssistantRow(buffer, meta)
+      return next
+    })
+  }, [])
+
+  /** Run 终态收口：撤缓冲与流式态，消息对齐服务端投影；失败且无最终行时保留本地错误行 */
+  const finishDshController = useCallback(async (controller: DshRunController, finalRun: {
+    status: KernelRunStatus
+    wait_reason: string | null
+  }) => {
+    const conversationId = controller.conversationId
+    controller.disposed = true
+    controller.abort.abort()
+    if (dshControllersRef.current.get(conversationId)?.runId === controller.runId) {
+      dshControllersRef.current.delete(conversationId)
+    }
+    streamsRef.current.delete(conversationId)
+    setStreamingIds(current => {
+      const next = new Set(current)
+      next.delete(conversationId)
+      return next
+    })
+    setStopping(false)
+    // DSH 首版不触发会话纪要自动生成（避免 DSH 收发链路引入额外模型调用；
+    // builtin 聊天流的触点不变）
+    // 引擎失败如实告知（failed 绝不表述为「已停止」；wait_reason 机器码译出）
+    if (finalRun.status === 'failed') {
+      toast.error('生成失败', { description: dshWaitReasonText(finalRun.wait_reason) ?? '请稍后重试' })
+    }
+    let freshConversations: SuperConversation[] | null = null
+    try {
+      const rows = await superAssistantApi.messages(conversationId)
+      // 等待期间用户可能已切走：仅当仍选中本会话时才覆盖消息视图
+      if (selectedIdRef.current === conversationId) {
+        const base = stripDshTempMessages(rows)
+        // 服务端终行（与 overlay 同 id）已可见：直接采用
+        const serverTerminalVisible = base.some(item => item.id === dshOverlayMessageId(controller.runId))
+        // 防御：终行尚未投影时保留本地终态行（failed/expired 如实标注，绝不含成功或已停止），下个轮询周期与服务端对齐
+        setMessages(serverTerminalVisible || finalRun.status === 'completed'
+          ? base
+          : [...base, dshTerminalFallbackRow(
+            conversationId,
+            controller.runId,
+            controller.createdAt,
+            finalRun.status,
+            finalRun.wait_reason,
+          )])
+      }
+      freshConversations = await refreshConversations()
+    } catch { /* optimistic state remains usable */ }
+    // 排队追问：终态后派发下一条（与旧聊天流的轮询队列同语义）；派发前核对
+    // 会话模型仍在兼容集内（目录可能在排队期间变更）——不合格时退回输入框，
+    // 不再把注定被服务端拒绝的输入发成 Run；列表刷新失败时交服务端兜底
+    const queued = shiftQueue(queuedByConvRef.current[conversationId] || [])
+    const updatedQueue = { ...queuedByConvRef.current, [conversationId]: queued.rest }
+    queuedByConvRef.current = updatedQueue
+    setQueuedByConv(updatedQueue)
+    if (queued.next) {
+      const boundModelId = freshConversations?.find(item => item.id === conversationId)?.model_config_id ?? null
+      if (freshConversations === null || (boundModelId !== null && dshEligibleModelIdsRef.current.has(boundModelId))) {
+        void dispatchDshRef.current(queued.next, conversationId)
+        return
+      }
+      if (selectedIdRef.current === conversationId) {
+        setInput(queued.next)
+        inputRef.current = queued.next
+      }
+      draftsRef.current.set(conversationId, queued.next)
+      persistDrafts()
+    }
+    if (selectedIdRef.current === conversationId) window.setTimeout(() => senderRef.current?.focus(), 0)
+  }, [persistDrafts, refreshConversations])
+
+  /** 订阅（或重入续订同一）Run：快照对齐 → SSE 增量 → 流关闭后回到快照核对终态 */
+  const startDshController = useCallback((conversationId: string, runId: string, createdAt: string) => {
+    const existing = dshControllersRef.current.get(conversationId)
+    if (existing) {
+      if (existing.runId === runId) return
+      existing.disposed = true
+      existing.abort.abort()
+    }
+    const controller: DshRunController = {
+      runId,
+      conversationId,
+      createdAt,
+      abort: new AbortController(),
+      projection: { run: null, lastSeq: null },
+      lastEventId: undefined,
+      disposed: false,
+    }
+    dshControllersRef.current.set(conversationId, controller)
+    streamsRef.current.set(conversationId, {
+      messageId: dshOverlayMessageId(runId),
+      content: '',
+      steps: [],
+      status: 'streaming',
+      tokenUsage: {},
+      thinkingRound: null,
+    })
+    setStreamingIds(current => new Set(current).add(conversationId))
+    void (async () => {
+      // 服务端在 Run 接受时已投影用户消息：先对齐一次持久化事实源
+      try {
+        if (selectedIdRef.current === conversationId) {
+          const rows = await superAssistantApi.messages(conversationId)
+          if (!controller.disposed && selectedIdRef.current === conversationId) {
+            setMessages(mergeDshServerMessages(rows, streamsRef.current.get(conversationId), {
+              conversationId,
+              createdAt,
+            }))
+          }
+        }
+      } catch { /* 乐观行兜底，终态时再对齐 */ }
+      while (!controller.disposed && !controller.abort.signal.aborted) {
+        try {
+          const snapshot = await superAssistantApi.kernelRun(runId)
+          if (controller.disposed || controller.abort.signal.aborted) return
+          controller.projection = projectionFromSnapshot(snapshot, controller.lastEventId)
+          syncDshControllerState(controller)
+          if (KERNEL_RUN_TERMINAL_STATUSES.has(snapshot.status)) {
+            await finishDshController(controller, snapshot)
+            return
+          }
+          await superAssistantApi.streamKernelRun(runId, event => {
+            if (controller.disposed) return
+            controller.projection = reduceKernelRunEvent(controller.projection, event)
+            if (event.id) controller.lastEventId = event.id
+            syncDshControllerState(controller)
+          }, { lastEventId: controller.lastEventId, signal: controller.abort.signal })
+          // 流正常结束（服务端关闭回放/心跳窗口）：回到循环顶部刷新权威快照
+        } catch (cause) {
+          if (controller.disposed || controller.abort.signal.aborted) return
+          if ((cause as { status?: number }).status === 410) {
+            // 回放窗口已越过持久游标：重置游标，从权威快照尾部重新续订
+            controller.lastEventId = undefined
+            continue
+          }
+          await new Promise(resolve => window.setTimeout(resolve, 1000))
+        }
+      }
+    })()
+  }, [finishDshController, syncDshControllerState])
+
+  /** 取消 DSH Run：If-Match 携带当前 version，版本冲突时刷新快照重试一次 */
+  const cancelDshRun = useCallback(async (controller: DshRunController) => {
+    for (let attempt = 0; attempt < 2; attempt += 1) {
+      const version = controller.projection.run?.version
+      if (typeof version !== 'number') throw new Error('任务状态尚未加载完成，请稍候重试')
+      try {
+        await superAssistantApi.cancelKernelRun(controller.runId, {
+          reason: 'user',
+          idempotency_key: `${controller.runId}:cancel:${crypto.randomUUID()}`,
+        }, version)
+        return
+      } catch (error) {
+        const detail = typeof error === 'object' && error !== null && 'detail' in error
+          ? String((error as { detail?: unknown }).detail)
+          : ''
+        if (detail === 'version_conflict' && attempt === 0) {
+          const fresh = await superAssistantApi.kernelRun(controller.runId)
+          controller.projection = projectionFromSnapshot(fresh, controller.lastEventId)
+          syncDshControllerState(controller)
+          continue
+        }
+        throw error
+      }
+    }
+  }, [syncDshControllerState])
+
+  /** 发送 DSH 消息：创建 Run（幂等键随本次提交唯一且稳定，网络层重试不重发） */
+  const dispatchDshMessage = useCallback(async (message: string, conversationId: string) => {
+    const submissionId = crypto.randomUUID()
+    const idempotencyKey = `dsh:${conversationId}:run:${submissionId}`
+    const now = new Date().toISOString()
+    const tempUserId = `dsh-user-${submissionId}`
+    const tempAssistantId = `dsh-assistant-${submissionId}`
+    setStopping(false)
+    setStreamingIds(current => new Set(current).add(conversationId))
+    dshSubmittingRef.current.add(conversationId)
+    if (selectedIdRef.current === conversationId) {
+      setMessages(current => [...current,
+        { id: tempUserId, conversation_id: conversationId, role: 'user', content: message, status: 'complete', steps: [], token_usage: {}, created_at: now },
+        { id: tempAssistantId, conversation_id: conversationId, role: 'assistant', content: '', status: 'streaming', steps: [], token_usage: {}, created_at: now },
+      ])
+    }
+    // DSH 首版不触发会话纪要自动生成（触点一只保留在 builtin 聊天流）
+    try {
+      const accepted = await superAssistantApi.createKernelRun(conversationId, {
+        goal: message,
+        idempotency_key: idempotencyKey,
+      })
+      dshSubmittingRef.current.delete(conversationId)
+      startDshController(conversationId, accepted.run_id, new Date().toISOString())
+    } catch (error) {
+      dshSubmittingRef.current.delete(conversationId)
+      setStreamingIds(current => {
+        const next = new Set(current)
+        next.delete(conversationId)
+        return next
+      })
+      if ((error as { status?: number }).status === 409 && errorDetailCode(error) !== 'dsh_model_unavailable') {
+        // 一会话最多一活跃 Run：本条未建 Run——撤掉乐观行并接管既有活跃 Run 续看
+        setMessages(current => current.filter(item => item.id !== tempUserId && item.id !== tempAssistantId))
+        let adopted = false
+        try {
+          const active = findActiveKernelRun(await superAssistantApi.kernelRuns(conversationId))
+          if (active) {
+            startDshController(conversationId, active.run_id, active.created_at)
+            adopted = true
+          }
+        } catch { /* 采用下方统一提示 */ }
+        toast.error('当前会话已有进行中的任务', {
+          description: adopted ? '已为你连接到进行中的任务，稍候再发送' : '请稍候再发送',
+        })
+        return
+      }
+      // 模型契约失败（dsh_model_unavailable / dsh_requires_model 等）按已知机器码
+      // 给出可行动文案；目录可能已变，重取引擎目录让会话模型下拉回到真实状态
+      if (errorDetailCode(error) === 'dsh_model_unavailable') {
+        superAssistantApi.executionEngines()
+          .then(list => setEngines(Array.isArray(list) ? list : []))
+          .catch(() => { /* 维持现有目录，下次进入页面再对齐 */ })
+      }
+      const friendlyText = dshModelErrorText(errorDetailCode(error)) ?? errorText(error, '发送失败')
+      setMessages(current => current.map(item => item.id === tempAssistantId
+        ? { ...item, content: friendlyText, status: 'error' as const }
+        : item))
+      toast.error('发送失败', { description: friendlyText })
+      // Run 未建立，服务端不会落任何消息：把草稿还给输入框，避免下个轮询周期
+      // 对齐服务端时乐观行消失导致用户文本丢失
+      if (selectedIdRef.current === conversationId) {
+        setInput(message)
+        inputRef.current = message
+        draftsRef.current.set(conversationId, message)
+        persistDrafts()
+      }
+    }
+  }, [persistDrafts, startDshController, toast])
+  dispatchDshRef.current = dispatchDshMessage
+
+  // DSH 会话重入（换会话/刷新）：查活跃 Run 并续订同一 Run，实时文本从快照
+  // assistant_text 续看；无活跃 Run 时不订阅（历史消息即服务端投影）
+  useEffect(() => {
+    const conversationId = selectedId
+    if (!conversationId || selectedEngine !== DSH_ENGINE_KEY) return
+    if (dshControllersRef.current.has(conversationId)) return
+    let alive = true
+    void (async () => {
+      try {
+        const active = findActiveKernelRun(await superAssistantApi.kernelRuns(conversationId))
+        if (!alive) return
+        if (active) startDshController(conversationId, active.run_id, active.created_at)
+      } catch { /* 静默：轮询与下次切换会再试 */ }
+    })()
+    return () => { alive = false }
+  }, [selectedId, selectedEngine, startDshController])
+
+  // 卸载清理：中止全部 DSH 订阅（Run 在服务端继续，重进页面可续订）
+  useEffect(() => () => {
+    for (const controller of dshControllersRef.current.values()) {
+      controller.disposed = true
+      controller.abort.abort()
+    }
+    dshControllersRef.current.clear()
+  }, [])
+
+  // 执行引擎目录：失败静默降级为仅 builtin（与 DSH 未启用的部署同表现）
+  useEffect(() => {
+    let alive = true
+    superAssistantApi.executionEngines()
+      .then(list => { if (alive) { setEngines(Array.isArray(list) ? list : []); setEnginesLoaded(true) } })
+      .catch(() => { if (alive) setEnginesLoaded(true) /* 非关键配置：不向加载聚合 toast 传播 */ })
+    return () => { alive = false }
+  }, [])
+
+  // 可访问本体目录：仅在 DSH 相关视图（新建选择 / 既有 DSH 会话徽标）懒加载；
+  // 失败不静默死路——选择器如实报错并给重试入口。在飞守卫用 ref 而非依赖项：
+  // loading 进依赖会在置位瞬间清理在飞 effect，导致请求结果被 alive 守卫丢弃、
+  // 选择器卡在「正在加载」。
+  const needOntologyOptions = dshComposing || selectedEngine === DSH_ENGINE_KEY
+  const ontologiesInFlightRef = useRef(false)
+  useEffect(() => {
+    if (!needOntologyOptions || ontologies.length > 0 || ontologiesInFlightRef.current) return
+    ontologiesInFlightRef.current = true
+    setOntologiesLoading(true)
+    ontologyApi.list({ page: 1, page_size: 100 })
+      .then(result => { setOntologies(result.items); setOntologiesFailed(false) })
+      .catch(() => { setOntologiesFailed(true) })
+      .finally(() => {
+        ontologiesInFlightRef.current = false
+        setOntologiesLoading(false)
+      })
+  }, [needOntologyOptions, ontologies.length])
+
+  /** 本体目录加载失败后的手动重试：清结果触发上方 effect 重新拉取 */
+  const retryOntologyOptions = () => {
+    setOntologies([])
+    setOntologiesFailed(false)
+  }
+
   const selectedModelId = selectedConversation?.model_config_id
     || (selectedId === null ? pendingModelId : null)
     || models.find(model => model.is_default)?.id
@@ -865,13 +1314,27 @@ export default function SuperAssistantPage() {
     }, 700)
   }
 
-  const createConversation = async () => {
+  const createConversation = async (options?: { executionEngine?: string; executionOntologyId?: string | null }) => {
     try {
-      const item = await superAssistantApi.createConversation({ model_config_id: selectedModelId || null })
+      // DSH 会话显式携带引擎、绑定本体与用户选择的模型（显式选择，无默认回落）；
+      // builtin 懒建沿用模型偏好
+      const item = await superAssistantApi.createConversation(
+        options?.executionEngine === DSH_ENGINE_KEY
+          ? {
+            execution_engine: DSH_ENGINE_KEY,
+            execution_ontology_id: options.executionOntologyId ?? null,
+            model_config_id: pendingModelId,
+          }
+          : { model_config_id: selectedModelId || null },
+      )
       selectedIdRef.current = item.id
       setConversations(current => [item, ...current]); setSelectedId(item.id); setMessages([])
       return item
-    } catch (error) { toast.error('新建会话失败', { description: errorText(error) }); return null }
+    } catch (error) {
+      const known = dshModelErrorText(errorDetailCode(error))
+      toast.error('新建会话失败', { description: known ?? errorText(error) })
+      return null
+    }
   }
 
   // 实时浏览器：未落地的新会话视图（selectedId 为 null）先复用现有建会话流程
@@ -896,12 +1359,28 @@ export default function SuperAssistantPage() {
     setBrowserDisplay('closed')
     // 新会话从默认模型开始：丢弃上一轮未落地视图遗留的待生效模型
     setPendingModelId(null)
+    // 引擎与绑定本体同样回到默认（builtin）
+    setPendingEngine(BUILTIN_ENGINE_KEY)
+    setPendingOntologyId(null)
     setSelectedId(null)
   }
 
   const deleteConversation = async () => {
     const conversation = deletingConversation
     if (!conversation) return
+    // DSH 活跃订阅随会话一并撤销（服务端 Run 由删除会话级联处理）
+    const dshController = dshControllersRef.current.get(conversation.id)
+    if (dshController) {
+      dshController.disposed = true
+      dshController.abort.abort()
+      dshControllersRef.current.delete(conversation.id)
+      streamsRef.current.delete(conversation.id)
+      setStreamingIds(current => {
+        const next = new Set(current)
+        next.delete(conversation.id)
+        return next
+      })
+    }
     try {
       await superAssistantApi.deleteConversation(conversation.id)
       const next = conversations.filter(item => item.id !== conversation.id)
@@ -934,10 +1413,16 @@ export default function SuperAssistantPage() {
   const changeModel = async (modelId: string) => {
     // 未落地新会话视图：会话尚不存在，无 PATCH 可发，暂存待懒建时携带
     if (!selectedId) { setPendingModelId(modelId || null); return }
+    // DSH：Run 进行中/提交在途时服务端会以 409 engine_run_in_progress 拒绝改模型，
+    // 本地守卫先行拦下（另一端发起的 Run 本地不可见，仍由服务端兜底并给出同义提示）
+    if (dshInputActive && (runningHere || dshSubmittingRef.current.has(selectedId))) return
     try {
       const updated = await superAssistantApi.updateConversation(selectedId, { model_config_id: modelId || null })
       setConversations(current => current.map(item => item.id === updated.id ? updated : item))
-    } catch (error) { toast.error('模型切换失败', { description: errorText(error) }) }
+    } catch (error) {
+      const known = dshModelErrorText(errorDetailCode(error))
+      toast.error('模型切换失败', { description: known ?? errorText(error) })
+    }
   }
 
   const saveTitle = async () => {
@@ -1228,7 +1713,10 @@ export default function SuperAssistantPage() {
 
   const send = async (value?: string) => {
     const message = (value ?? input).trim()
-    if (!message || models.length === 0) return
+    if (!message) return
+    // DSH：模型与本体（新建视图）都就绪才可发送/排队——不合格的模型把新发送
+    // 挡在本地（读历史与停止不受影响）；builtin 沿用模型目录就绪判定
+    if (dshInputActive ? !dshSendReady : models.length === 0) return
     if (runningHere && selectedId) {
       queueMessage(selectedId, message)
       setInput('')
@@ -1238,19 +1726,36 @@ export default function SuperAssistantPage() {
       return
     }
     let conversation = selectedConversation
-    if (!conversation) conversation = await createConversation()
-    if (!conversation) return
+    if (!conversation) {
+      conversation = await createConversation(dshComposing
+        ? { executionEngine: pendingEngine, executionOntologyId: pendingOntologyId }
+        : undefined)
+      if (!conversation) return
+    }
     const conversationId = conversation.id
     setInput('')
     inputRef.current = ''
     draftsRef.current.set(conversationId, '')
     draftsRef.current.set(NEW_DRAFT_KEY, '')
     persistDrafts()
+    // DSH 会话：输入只建 Run，绝不发进旧 chat 端点
+    if (conversationExecutionEngine(conversation) === DSH_ENGINE_KEY) {
+      await dispatchDshMessage(message, conversationId)
+      return
+    }
     await dispatchMessage(message, conversationId, conversation.model_config_id || selectedModelId || null)
   }
 
   const stop = async () => {
     if (!selectedId || !runningHere || stopping) return
+    const dshController = dshControllersRef.current.get(selectedId)
+    if (dshController) {
+      // DSH：停止 = run cancel（If-Match + 幂等键），SSE 保持打开等状态事件确认
+      setStopping(true)
+      try { await cancelDshRun(dshController) }
+      catch (error) { setStopping(false); toast.error('停止失败', { description: errorText(error) }) }
+      return
+    }
     setStopping(true)
     try { await superAssistantApi.cancel(selectedId) }
     catch (error) { setStopping(false); toast.error('停止失败', { description: errorText(error) }) }
@@ -1292,7 +1797,9 @@ export default function SuperAssistantPage() {
     finally { setPendingDecision(null) }
   }
 
-  const hasDraft = input.trim().length > 0 && models.length > 0
+  // DSH 输入域：仅文本；模型不合格（未选/不可用）或未落地视图缺本体时新发送被阻止，
+  // 读历史与停止不受影响——runningHere 下空输入仍呈现停止按钮
+  const hasDraft = input.trim().length > 0 && (dshInputActive ? dshSendReady : models.length > 0)
   const canSend = hasDraft
   const showStop = runningHere && !hasDraft
 
@@ -1388,27 +1895,36 @@ export default function SuperAssistantPage() {
   const senderNativeProps = { autoFocus: true, 'aria-label': '向超级助手发送消息' }
   const placeholder = loading
     ? '正在加载可用模型…'
-    : modelLoadFailed
-      ? '模型列表加载失败，请刷新页面重试'
-      : models.length
-        ? '输入消息；Shift + Enter 换行'
-        : '请先到“模型配置”启用一个文本 LLM'
+    : dshInputActive
+      ? dshModelChoice === 'missing'
+        ? (dshModels.length === 0 && enginesLoaded ? '暂无该引擎兼容的模型，可到「管理模型」配置' : '请先在右上角选择会话模型')
+        : dshModelChoice === 'unavailable'
+          ? '当前会话模型不可用，请到右上角重新选择'
+          : '输入消息；Shift + Enter 换行'
+      : modelLoadFailed
+        ? '模型列表加载失败，请刷新页面重试'
+        : models.length
+          ? '输入消息；Shift + Enter 换行'
+          : '请先到“模型配置”启用一个文本 LLM'
   const hasMessages = messages.length > 0
 
   const renderComposer = (prominent = false) => (
     <div className="w-full">
-      <input
-        ref={fileInputRef}
-        type="file"
-        multiple
-        accept={ATTACH_ACCEPT}
-        aria-label="选择会话附件文件"
-        className="hidden"
-        onChange={event => {
-          const inputElement = event.currentTarget
-          void uploadAttachments(inputElement.files).finally(() => { inputElement.value = '' })
-        }}
-      />
+      {/* DSH 输入仅文本：会话附件上传入口整体不渲染 */}
+      {!dshInputActive && (
+        <input
+          ref={fileInputRef}
+          type="file"
+          multiple
+          accept={ATTACH_ACCEPT}
+          aria-label="选择会话附件文件"
+          className="hidden"
+          onChange={event => {
+            const inputElement = event.currentTarget
+            void uploadAttachments(inputElement.files).finally(() => { inputElement.value = '' })
+          }}
+        />
+      )}
       <div
         data-testid="super-assistant-composer"
         className={`relative overflow-visible rounded-xl border border-border bg-card transition-colors focus-within:border-brand focus-within:ring-2 focus-within:ring-ring ${prominent ? 'shadow-sm' : ''}`}
@@ -1439,9 +1955,11 @@ export default function SuperAssistantPage() {
           </div>
         )}
         {/* slash 命令提示：目录由已启用的外部集成下发，输入 / 即列出全部可选；
-            未配置/未启用时目录为空，不出现任何提示 */}
+            未配置/未启用时目录为空，不出现任何提示；DSH 输入仅文本，不提示命令 */}
         {(() => {
-          const slashHints = multicaConfig?.enabled ? matchSlashCommands(input, multicaConfig.commands) : []
+          const slashHints = multicaConfig?.enabled && !dshInputActive
+            ? matchSlashCommands(input, multicaConfig.commands)
+            : []
           return slashHints.length > 0 && (
             <div data-testid="multica-command-hints" className="flex flex-wrap items-center gap-1.5 border-b border-border px-2.5 py-2">
               <span className="text-xs text-[var(--color-text-tertiary)]">命令</span>
@@ -1537,11 +2055,12 @@ export default function SuperAssistantPage() {
             onCancel={() => void stop()}
             loading={false}
             // 空态主输入框占位符：只指向当下真实存在的入口——斜杠命令仅在
-            // 外部集成已启用时提示（未配置时写了也用不了）；空会话没有「本会话附件」可指
-            placeholder={prominent && !loading && !modelLoadFailed && models.length > 0
-              ? (multicaConfig?.enabled ? '输入消息；Shift + Enter 换行 · 输入 / 调用已接入的命令' : '输入消息；Shift + Enter 换行')
+            // 外部集成已启用时提示（未配置时写了也用不了）；空会话没有「本会话附件」可指；
+            // DSH 输入仅文本，不提示命令；DSH 模型未就绪时以阻止提示优先
+            placeholder={prominent && !loading && !modelLoadFailed && (dshInputActive ? dshSendReady : models.length > 0)
+              ? (multicaConfig?.enabled && !dshInputActive ? '输入消息；Shift + Enter 换行 · 输入 / 调用已接入的命令' : '输入消息；Shift + Enter 换行')
               : placeholder}
-            disabled={models.length === 0}
+            disabled={!dshInputActive && models.length === 0}
             autoSize={{ minRows: 1, maxRows: 6 }}
             suffix={false}
             className="w-full"
@@ -1551,16 +2070,18 @@ export default function SuperAssistantPage() {
         {dictation.phase === 'idle' ? (
         <div className="flex min-h-12 items-center justify-between gap-2 px-2.5 py-2">
           <div className="flex min-w-0 items-center gap-1">
-            <button
-              type="button"
-              onClick={() => fileInputRef.current?.click()}
-              disabled={uploading}
-              title="上传会话附件（仅本会话可见）"
-              aria-label="上传会话附件"
-              className="flex h-8 w-8 shrink-0 items-center justify-center rounded-lg text-[var(--color-text-tertiary)] transition-colors hover:bg-[var(--color-bg-hover)] hover:text-brand-ink active:scale-[0.98] disabled:opacity-50 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
-            >
-              {uploading ? <Loader2 size={16} className="animate-spin" /> : <Paperclip size={16} />}
-            </button>
+            {!dshInputActive && (
+              <button
+                type="button"
+                onClick={() => fileInputRef.current?.click()}
+                disabled={uploading}
+                title="上传会话附件（仅本会话可见）"
+                aria-label="上传会话附件"
+                className="flex h-8 w-8 shrink-0 items-center justify-center rounded-lg text-[var(--color-text-tertiary)] transition-colors hover:bg-[var(--color-bg-hover)] hover:text-brand-ink active:scale-[0.98] disabled:opacity-50 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
+              >
+                {uploading ? <Loader2 size={16} className="animate-spin" /> : <Paperclip size={16} />}
+              </button>
+            )}
             {/* 非安全上下文（普通 HTTP）或偏好关闭时整体隐藏；模型未就绪仍显示，
                 点击转写时会收到 503 的明确指引 */}
             {voiceSupported && voiceEnabled && (
@@ -1882,18 +2403,40 @@ export default function SuperAssistantPage() {
               窄屏（<md）胶囊整体让位，横向空间优先留给标题与模型选择器 */}
           {!loading && selectedConversation && (
             <div className={configOpen ? 'hidden shrink-0 2xl:block' : 'hidden shrink-0 md:block'}>
-              <ContextUsage messages={messages} model={selectedModel} />
+              <ContextUsage messages={messages} model={dshInputActive ? dshSelectedModel : selectedModel} />
             </div>
           )}
+          {/* 引擎徽标：仅 DSH 会话显示（附带绑定本体名），替代模型选择器的位置常显；
+              builtin 会话不新增徽标（首版不为平台默认会话引入额外视觉噪音） */}
+          {selectedConversation && selectedEngine === DSH_ENGINE_KEY && (
+            <span
+              data-testid="super-assistant-engine-badge"
+              title={`执行引擎：${engineLabelFor(selectedEngine)}（本体：${boundOntologyName ?? boundOntologyId ?? '未绑定'}）`}
+              className="inline-flex h-9 min-w-0 shrink-0 items-center gap-1.5 rounded-lg border border-brand-line bg-[var(--color-context-usage-bg)] px-2.5 text-xs text-brand-ink"
+            >
+              <Zap size={13} className="shrink-0" aria-hidden="true" />
+              <span className="truncate">{engineLabelFor(selectedEngine)}</span>
+              {boundOntologyName && (
+                <span className="max-w-32 truncate text-[var(--color-text-tertiary)]" title={boundOntologyName}>
+                  · {boundOntologyName}
+                </span>
+              )}
+            </span>
+          )}
+          {/* 会话模型下拉：builtin 与 DSH 共用同一入口与「管理模型」跳转项。
+              DSH 选项集 = 引擎目录 compatible_model_config_ids 过滤原始启用 LLM 集合
+              （无 usage-tags 回退、无默认回落，必须显式选择）；已绑定模型不在兼容集时
+              触发器呈现「模型不可用」而非空白 */}
           <Select
-            value={selectedModelIdForDisplay}
+            value={dshInputActive ? (dshModelChoice === 'eligible' ? dshBoundModelId ?? '' : '') : selectedModelIdForDisplay}
             onValueChange={value => {
               // 「管理模型」仅作跳转入口：不切换会话模型，直接进入模型配置页
               if (value === MANAGE_MODELS_VALUE) { navigate('/models'); return }
               void changeModel(value)
             }}
             // 未落地新会话视图（selectedId 为 null）同样可选模型：选择暂存为
-            // 待生效状态，随懒建/首发携带；仅会话流式生成期间锁定
+            // 待生效状态，随懒建/首发携带；流式生成期间锁定（DSH Run 进行中改模型
+            // 会被服务端 409 engine_run_in_progress 拒绝，本地先行禁用）
             disabled={runningHere}
           >
             {/* 与左侧「上下文」框同一语言：1px 绿色细边框、浅绿底、无阴影。
@@ -1907,12 +2450,12 @@ export default function SuperAssistantPage() {
               className="h-9 w-36 border-brand-line bg-[var(--color-context-usage-bg)] text-xs shadow-none hover:border-brand focus-visible:ring-0 focus-visible:border-brand sm:w-48 xl:w-60"
             >
               {/* 触发器只显示配置名；底座模型放在选项第二行，不再拼接撑满一行 */}
-              <SelectValue placeholder={models.length === 0 ? '无可用模型' : '选择模型'}>
-                {selectedModel ? selectedModel.name : undefined}
+              <SelectValue placeholder={dshInputActive ? dshModelPlaceholder : models.length === 0 ? '无可用模型' : '选择模型'}>
+                {(dshInputActive ? dshSelectedModel : selectedModel)?.name ?? undefined}
               </SelectValue>
             </SelectTrigger>
             <SelectContent>
-              {models.map(model => (
+              {(dshInputActive ? dshModels : models).map(model => (
                 <SelectItem key={model.id} value={model.id} className="text-xs">
                   <span className="flex min-w-0 flex-col items-start gap-0.5 py-0.5">
                     <span className="max-w-56 truncate">{model.name}</span>
@@ -1929,6 +2472,8 @@ export default function SuperAssistantPage() {
               )}
             </SelectContent>
           </Select>
+          {/* 实时浏览器由旧聊天流的工具链驱动：DSH 输入域（含未落地 DSH 新视图）不提供入口 */}
+          {!dshInputActive && (
           <button
             type="button"
             onClick={() => void openBrowser()}
@@ -1938,6 +2483,7 @@ export default function SuperAssistantPage() {
           >
             <Monitor size={15} />
           </button>
+          )}
           {/* 长期记忆入口：直达助手配置面板的「记忆」tab（记忆跨会话共享，不绑定当前会话）；
               与定时任务同一档轻量描边——强调色留给实时浏览器/助手配置两个主入口；
               窄屏收进「⋯」溢出菜单，镜像项见下方 Popover */}
@@ -1984,6 +2530,7 @@ export default function SuperAssistantPage() {
                 <Clock size={15} className="shrink-0 text-brand-ink" />
                 定时任务
               </button>
+              {!dshInputActive && (
               <button
                 type="button"
                 onClick={() => { setHeaderOverflowOpen(false); void openBrowser() }}
@@ -1992,6 +2539,7 @@ export default function SuperAssistantPage() {
                 <Monitor size={15} className="shrink-0 text-brand-ink" />
                 {browserDisplay === 'pip' ? '恢复实时浏览器' : '打开实时浏览器'}
               </button>
+              )}
               <button
                 type="button"
                 onClick={() => { setHeaderOverflowOpen(false); openAssistantConfigTab('memory') }}
@@ -2043,7 +2591,9 @@ export default function SuperAssistantPage() {
                 />
               </div>
             )}
-            {!kernelRunId && selectedId && <KernelRunList conversationId={selectedId} />}
+            {/* kernel 长任务列表仅服务旧聊天流会话：DSH 会话的 Run 只经聊天流呈现，
+                避免同一 Run 在任务卡与消息流两个区域重复 */}
+            {!kernelRunId && selectedId && selectedEngine !== DSH_ENGINE_KEY && <KernelRunList conversationId={selectedId} />}
             {/* 聊天区域右键菜单：头部五大功能入口（决策事项/会话纪要/项目管理/领域知识/能力拓展）
                 迁入此处，会话纪要下方追加「提交工单」（复用全站工单弹窗）。
                 仅空白处触发——消息气泡与输入框根节点自行 stopPropagation 放行浏览器
@@ -2059,6 +2609,88 @@ export default function SuperAssistantPage() {
                     <p className="super-assistant-hero-shimmer absolute inset-x-0 bottom-full z-10 mb-12 pb-1 text-center text-3xl font-semibold tracking-tight sm:text-4xl">
                       SuperAgent 工作空间 2.0
                     </p>
+                    {/* 新建会话的执行引擎选择：仅未落地新会话视图（引擎/本体只在
+                        创建时提交，落地后只读展示，已保存的空会话不再出现无生效
+                        路径的选择器）；目录含 DSH 时才出现，选 DSH 追加绑定本体
+                        （可访问本体目录，最后一道权限由后端核对） */}
+                    {selectedId === null && dshEngineSelectable && (
+                      <div data-testid="super-assistant-engine-picker" className="relative z-10 mb-3 flex w-full flex-wrap items-center justify-center gap-2">
+                        <Select
+                          value={pendingEngine}
+                          onValueChange={value => {
+                            setPendingEngine(value || BUILTIN_ENGINE_KEY)
+                            // 引擎切换重置待生效模型：DSH 兼容集与 builtin 过滤集不同，
+                            // 跨引擎保留旧选择会把不适用配置带进懒建请求
+                            setPendingModelId(null)
+                            if (value !== DSH_ENGINE_KEY) setPendingOntologyId(null)
+                          }}
+                        >
+                          <SelectTrigger
+                            aria-label="执行引擎"
+                            data-testid="super-assistant-engine-select"
+                            className="h-9 w-40 border-brand-line bg-[var(--color-context-usage-bg)] text-xs shadow-none hover:border-brand focus-visible:ring-0 focus-visible:border-brand"
+                          >
+                            <SelectValue>{engineLabelFor(pendingEngine)}</SelectValue>
+                          </SelectTrigger>
+                          <SelectContent>
+                            {engines.map(engine => (
+                              <SelectItem key={engine.key} value={engine.key} className="text-xs">
+                                <span className="flex min-w-0 flex-col items-start gap-0.5 py-0.5">
+                                  <span className="max-w-56 truncate">{engine.label}</span>
+                                  {engine.requires_ontology && (
+                                    <span className="max-w-56 truncate text-[11px] text-[var(--color-text-tertiary)]">需绑定本体</span>
+                                  )}
+                                </span>
+                              </SelectItem>
+                            ))}
+                          </SelectContent>
+                        </Select>
+                        {pendingEngine === DSH_ENGINE_KEY && (
+                          <>
+                            <Select
+                              value={pendingOntologyId ?? ''}
+                              onValueChange={value => setPendingOntologyId(value || null)}
+                            >
+                              <SelectTrigger
+                                aria-label="绑定本体"
+                                data-testid="super-assistant-ontology-select"
+                                className="h-9 w-56 border-brand-line bg-[var(--color-context-usage-bg)] text-xs shadow-none hover:border-brand focus-visible:ring-0 focus-visible:border-brand"
+                              >
+                                <SelectValue placeholder={ontologiesLoading
+                                  ? '正在加载本体…'
+                                  : ontologiesFailed
+                                    ? '本体列表加载失败'
+                                    : ontologies.length
+                                      ? '选择绑定的本体'
+                                      : '暂无可绑定本体'}
+                                >
+                                  {boundOntologyName ?? undefined}
+                                </SelectValue>
+                              </SelectTrigger>
+                              <SelectContent>
+                                {ontologies.map(item => (
+                                  <SelectItem key={item.id} value={item.id} className="text-xs">
+                                    <span className="flex min-w-0 flex-col items-start gap-0.5 py-0.5">
+                                      <span className="max-w-56 truncate">{item.name}</span>
+                                      <span className="max-w-56 truncate text-[11px] text-[var(--color-text-tertiary)]">{item.domain}</span>
+                                    </span>
+                                  </SelectItem>
+                                ))}
+                              </SelectContent>
+                            </Select>
+                            {ontologiesFailed && (
+                              <button
+                                type="button"
+                                onClick={retryOntologyOptions}
+                                className="h-9 shrink-0 rounded-lg border border-brand-line bg-[var(--color-context-usage-bg)] px-2.5 text-xs text-brand-ink transition-colors hover:border-brand focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
+                              >
+                                重试
+                              </button>
+                            )}
+                          </>
+                        )}
+                      </div>
+                    )}
                     {renderComposer(true)}
                   </div>
                 </div>

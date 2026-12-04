@@ -1,9 +1,14 @@
 """本体 MCP 端点的请求级认证与失败节流。
 
-凭据取自 ``X-OpenOntology-Username``/``X-OpenOntology-Password``：原样逐
+公开凭据取自 ``X-OpenOntology-Username``/``X-OpenOntology-Password``：原样逐
 字节使用（不 percent-decode），控制字符/超长拒绝，每请求复用
-``authenticate_user`` + agent 菜单校验。凭据与请求头值绝不进入日志或
-异常文本：错误只含静态 code/message。
+``authenticate_user`` + agent 菜单校验。
+
+运行凭据取自 ``X-OpenOntology-Run``/``X-OpenOntology-Run-Token``：必须成对，
+且不得与公开凭据请求头混用。这里只做格式校验，真伪由组合根注入的回调
+判定（本域不感知签发方）。
+
+凭据与请求头值绝不进入日志或异常文本：错误只含静态 code/message。
 """
 from __future__ import annotations
 
@@ -15,10 +20,16 @@ from sqlalchemy.orm import Session
 
 USERNAME_HEADER = "x-openontology-username"
 PASSWORD_HEADER = "x-openontology-password"
+RUN_HEADER = "x-openontology-run"
+RUN_TOKEN_HEADER = "x-openontology-run-token"
 
 # 格式边界：密码上限对齐 auth LoginRequest；用户名对齐 User.username 语义。
 MAX_USERNAME_LENGTH = 64
 MAX_PASSWORD_LENGTH = 128
+# 运行凭据：run id 对齐执行运行主键长度；token 是不透明随机串，上限只为
+# 挡超长请求头，不规定其编码。
+MAX_RUN_ID_LENGTH = 64
+MAX_RUN_TOKEN_LENGTH = 512
 
 # 认证并发上界：立即拒绝而不是排队，防止 bcrypt 风暴占满线程池。
 MAX_CONCURRENT_AUTH = 8
@@ -155,6 +166,38 @@ def extract_credentials(headers) -> tuple[str, str]:
     if _reject_control_chars(username) or _reject_control_chars(password):
         raise McpAuthError(400, "invalid_credentials_format", "认证请求头格式无效")
     return username, password
+
+
+def has_run_credentials(headers) -> bool:
+    """任一运行凭据请求头出现即走运行凭据分支（成对与否由提取函数判定）。"""
+    return (
+        headers.get(RUN_HEADER) is not None
+        or headers.get(RUN_TOKEN_HEADER) is not None
+    )
+
+
+def extract_run_credentials(headers) -> tuple[str, str]:
+    """提取运行凭据对并做格式校验，返回 (run_id, token) 原值。
+
+    与公开用户名/密码请求头同时出现是客户端配置错误（400），不进入任何
+    校验；缺一半与公开凭据同码（401 missing_credentials）。
+    """
+    if (
+        headers.get(USERNAME_HEADER) is not None
+        or headers.get(PASSWORD_HEADER) is not None
+    ):
+        raise McpAuthError(
+            400, "mixed_credentials", "运行凭据不能与用户名/密码请求头同时使用"
+        )
+    run_id = headers.get(RUN_HEADER)
+    token = headers.get(RUN_TOKEN_HEADER)
+    if run_id is None or token is None or not run_id or not token:
+        raise McpAuthError(401, "missing_credentials", "缺少认证请求头")
+    if len(run_id) > MAX_RUN_ID_LENGTH or len(token) > MAX_RUN_TOKEN_LENGTH:
+        raise McpAuthError(400, "invalid_credentials_format", "认证请求头格式无效")
+    if _reject_control_chars(run_id) or _reject_control_chars(token):
+        raise McpAuthError(400, "invalid_credentials_format", "认证请求头格式无效")
+    return run_id, token
 
 
 def authenticate(db: Session, username: str, password: str, *, client: str) -> AuthenticatedPrincipal:

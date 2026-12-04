@@ -822,6 +822,7 @@ services:
       context: ./backend
       args:
         PYTHON_BASE_IMAGE: ${PYTHON_BASE_IMAGE:-python:3.12-slim}
+        SUPER_ASSISTANT_DSH_BUILD: ${SUPER_ASSISTANT_DSH_BUILD:-0}
     # CI must be able to build/validate the immutable image without production
     # secrets.  Runtime deployment is still fail-closed: deploy-prod.sh requires
     # .env and the application rejects insecure production defaults at startup.
@@ -1114,6 +1115,7 @@ services:
       context: ./backend
       args:
         PYTHON_BASE_IMAGE: ${PYTHON_BASE_IMAGE:-python:3.12-slim}
+        SUPER_ASSISTANT_DSH_BUILD: ${SUPER_ASSISTANT_DSH_BUILD:-0}
     env_file:
       - path: .env
         required: false

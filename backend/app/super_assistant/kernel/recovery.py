@@ -13,7 +13,10 @@ import json
 from sqlalchemy import select
 from sqlalchemy.orm import Session
 
+from app.super_assistant.engines import BUILTIN
+
 from .contracts import RunStatus
+from .external_engine import expire_external_run, fence_lost_engine
 from .models import Approval, Artifact, ExecutionAttempt, ExecutionCall, ExecutionEvent, ExecutionRun, ExecutionStep, ExecutionTurn, InboxItem
 from .policies import ChildResult, ChildStatus, ExecutionPolicy, JoinDecision, JoinPolicy, decide_child_join
 from .reconciler import decide_run_timeout, should_recover_run
@@ -22,6 +25,7 @@ from .store import _add_outbox, _now, acquire_lease, append_event
 
 _TERMINAL = {RunStatus.COMPLETED.value, RunStatus.FAILED.value, RunStatus.CANCELLED.value, RunStatus.EXPIRED.value}
 _UNRESOLVED = {"offered", "dispatched", "running", "waiting_external", "cancel_requested", "reconciling"}
+_EXTERNAL_QUEUE_STALE = timedelta(seconds=30)
 
 
 def _child_status(value: str) -> ChildStatus:
@@ -179,6 +183,9 @@ def expire_due_runs_once(db: Session, *, policy: ExecutionPolicy | None = None, 
     rows = db.scalars(select(ExecutionRun).where(ExecutionRun.status.not_in(_TERMINAL)).order_by(ExecutionRun.updated_at).limit(limit).with_for_update(skip_locked=True)).all()
     changed = 0
     for run in rows:
+        if run.execution_engine != BUILTIN:
+            changed += int(expire_external_run(db, run, now))
+            continue
         unresolved_ids = list(db.scalars(select(ExecutionCall.id).where(ExecutionCall.run_id == run.id, ExecutionCall.status.in_(_UNRESOLVED))).all())
         unresolved_count = len(unresolved_ids)
         decision = decide_run_timeout(
@@ -233,6 +240,18 @@ def recover_stuck_runs_once(db: Session, *, policy: ExecutionPolicy | None = Non
     changed = 0
     for run in rows:
         if _utc(run.lease_expires_at) and _utc(run.lease_expires_at) > now:
+            continue
+        if run.execution_engine != BUILTIN:
+            if run.status == RunStatus.ACTIVE and run.engine_started_at is not None:
+                fence_lost_engine(db, run)
+                changed += 1
+            elif (run.status == RunStatus.QUEUED and run.engine_started_at is None
+                  and run.deadline is not None and _utc(run.deadline) > now
+                  and now - _utc(run.updated_at) >= _EXTERNAL_QUEUE_STALE):
+                # External Runs have a shorter deadline than the builtin stuck detector.
+                run.version += 1
+                _add_outbox(db, run, command_id=f"engine-dispatch:{run.id}:{run.version}", message_ref=f"run://{run.id}")
+                changed += 1
             continue
         if run.status not in {RunStatus.ACTIVE.value, RunStatus.QUEUED.value}:
             # 合法等待不是卡死：暂停交给 resume、取消交给 cancel 超时路径；

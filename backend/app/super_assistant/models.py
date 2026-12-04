@@ -26,6 +26,8 @@ class SuperAssistantConversation(Base):
     id: Mapped[str] = mapped_column(String, primary_key=True, default=_uuid)
     owner_id: Mapped[str] = mapped_column(String, ForeignKey("users.id", ondelete="CASCADE"), nullable=False, index=True)
     title: Mapped[str] = mapped_column(String(200), nullable=False, default="新会话")
+    execution_engine: Mapped[str] = mapped_column(String(32), nullable=False, default="builtin", server_default="builtin")
+    execution_ontology_id: Mapped[str | None] = mapped_column(String(64), nullable=True)
     model_config_id: Mapped[str | None] = mapped_column(String, ForeignKey("model_configs.id", ondelete="SET NULL"), nullable=True)
     browser_source_id: Mapped[str | None] = mapped_column(
         String, ForeignKey("v2_steward_browser_sources.id", ondelete="SET NULL",

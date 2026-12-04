@@ -304,12 +304,12 @@ def _revision_module():
 # 链与冻结定义
 # ---------------------------------------------------------------------------
 
-def test_latest_head_is_0157_and_the_revision_is_self_contained():
+def test_0157_is_in_the_single_head_chain_and_the_revision_is_self_contained():
     cfg = Config(str(BACKEND / "alembic.ini"))
     cfg.set_main_option("script_location", str(BACKEND / "alembic"))
     scripts = ScriptDirectory.from_config(cfg)
     assert scripts.get_heads() == [LATEST_HEAD]
-    assert LATEST_HEAD == REVISION
+    assert REVISION in {item.revision for item in scripts.walk_revisions()}
     assert scripts.get_revision(REVISION).down_revision == PARENT
     # The frozen definition never imports application models.
     assert "app." not in PATH.read_text(encoding="utf-8")
@@ -672,14 +672,14 @@ def test_full_chain_head_round_trip(migration_db):
     engine, _ = migration_db
     cfg = _config(engine)
     command.upgrade(cfg, "head")
-    assert _version(engine) == LATEST_HEAD == REVISION
+    assert _version(engine) == LATEST_HEAD
     assert _columns(engine, MODEL_SETTINGS) == {
         "id", "model_config_id", "created_at", "updated_at"}
     assert _platform_row(engine) == [(DEFAULT_ID, None)]
     command.downgrade(cfg, PARENT)
     assert MODEL_SETTINGS not in _tables(engine)
     command.upgrade(cfg, "head")
-    assert _version(engine) == REVISION
+    assert _version(engine) == LATEST_HEAD
     assert _columns(engine, MODEL_SETTINGS) == {
         "id", "model_config_id", "created_at", "updated_at"}
     assert _platform_row(engine) == [(DEFAULT_ID, None)]

@@ -11,6 +11,15 @@ class KernelRequest(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
 
+class ExecutionEngineView(KernelRequest):
+    key: str
+    label: str
+    requires_ontology: bool
+    # Carried only by an engine whose conversations bind a Model Management
+    # entry (DSH, possibly empty); omitted on the builtin engine.
+    compatible_model_config_ids: list[str] | None = None
+
+
 class BindingInput(KernelRequest):
     binding_mode: Literal["direct_ui", "delegated", "legacy"] = "direct_ui"
     ontology_id: str | None = None
@@ -92,6 +101,8 @@ class RunView(KernelRequest):
     calls: list[dict[str, Any]] = Field(default_factory=list)
     artifacts: list[dict[str, Any]] = Field(default_factory=list)
     binding_snapshot: dict[str, Any] = Field(default_factory=dict)
+    assistant_text: str | None = None
+    assistant_text_seq: int | None = None
 
 
 class RunSummary(KernelRequest):

@@ -1,6 +1,7 @@
 import { create } from 'zustand'
 
 import {
+  isBuiltinSuperConversation,
   superAssistantApi,
   type SuperConversation,
   type SuperMessage,
@@ -109,7 +110,9 @@ export const useAssistantWidgetStore = create<AssistantWidgetState>()((set, get)
     // 换账号初始化：用户级记忆状态一并重置，避免上一位用户的快照泄漏
     set({ loadingList: true, loadError: null, unavailable: null, memoryStatus: null })
     try {
-      const conversations = await superAssistantApi.conversations()
+      // 悬浮窗不上线 DSH：仅列出 builtin 会话，避免把输入误发进
+      // 不支持旧 chat 端点的 DSH 会话（DSH 只在主工作台使用）
+      const conversations = (await superAssistantApi.conversations()).filter(isBuiltinSuperConversation)
       const kept = get().activeId && conversations.some(item => item.id === get().activeId)
       const activeId = kept ? get().activeId : pickInitialConversationId(conversations, null)
       set({ conversations, activeId, loadingList: false, initializedFor: userId })
@@ -236,12 +239,12 @@ export const useAssistantWidgetStore = create<AssistantWidgetState>()((set, get)
         if (streamAbort.signal.aborted) {
           // 本地已取消：跳过消息回刷，避免服务端尚未感知取消时的 streaming 中间态覆盖本地取消态；
           // 下次打开面板时 setOpen 的 refreshMessages 会与服务端终态对齐
-          const conversations = await superAssistantApi.conversations()
+          const conversations = (await superAssistantApi.conversations()).filter(isBuiltinSuperConversation)
           set({ conversations })
         } else {
           const [messages, conversations] = await Promise.all([
             superAssistantApi.messages(conversationId),
-            superAssistantApi.conversations(),
+            superAssistantApi.conversations().then(list => list.filter(isBuiltinSuperConversation)),
           ])
           set(state => ({
             conversations,

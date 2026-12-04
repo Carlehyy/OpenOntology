@@ -27,6 +27,8 @@ class CamelModel(BaseModel):
 
 class ConversationCreate(BaseModel):
     title: str = Field(default="新会话", max_length=200)
+    execution_engine: str = Field(default="builtin", min_length=1, max_length=32)
+    execution_ontology_id: str | None = Field(default=None, min_length=1, max_length=64)
     model_config_id: str | None = None
 
 
@@ -42,6 +44,8 @@ class ConversationOut(ORMModel):
     title: str
     model_config_id: str | None
     browser_source_id: str | None
+    execution_engine: str = "builtin"
+    execution_ontology_id: str | None = None
     status: str
     created_at: datetime
     updated_at: datetime

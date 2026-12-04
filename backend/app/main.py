@@ -335,9 +335,12 @@ app.include_router(agent_query_view_router.router, prefix="/api/v2/formal/ontolo
 from app.ontologies.agent_query import router as agent_query_router
 app.include_router(agent_query_router.router, prefix="/api/v2/formal", tags=["ontology-agent-query"], dependencies=agent_guard)
 # 本体 MCP 对外端点 — StreamableHTTP 无状态 JSON（纯 ASGI 精确路由，凭据走
-# X-OpenOntology-* 请求头，不进 OpenAPI/JWT 守卫体系）
+# X-OpenOntology-* 请求头，不进 OpenAPI/JWT 守卫体系）。运行凭据
+# （X-OpenOntology-Run + X-OpenOntology-Run-Token）的真伪由超级助手判定：
+# 回调在组合根注入，本体域不 import 超级助手；未注入时运行凭据恒拒绝。
 from app.ontologies.mcp.server import register_routes as register_ontology_mcp_routes
-register_ontology_mcp_routes(app)
+from app.super_assistant.engines import authorize_run_query
+register_ontology_mcp_routes(app, run_authorizer=authorize_run_query)
 # 本体网络 — 跨本体全局图视图（只读，PG fo_*/发布快照，不依赖 Neo4j 投影就绪）
 from app.ontologies.network import router as ontology_network_router_module
 app.include_router(

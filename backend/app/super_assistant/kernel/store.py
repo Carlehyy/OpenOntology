@@ -31,13 +31,16 @@ from .models import (
     ExecutionEvent,
     ExecutionRun,
 )
-from ..models import SuperAssistantConversation
+from ..engines import BUILTIN, DSH, compatible_dsh_model, dsh_model_revision, dsh_runtime, has_unfinished_run
+from ..models import SuperAssistantConversation, SuperAssistantMessage
 
 
 UTC = timezone.utc
 RUN_DEADLINE = timedelta(hours=24)
 CANCEL_GRACE = timedelta(seconds=30)
+DSH_RUN_DEADLINE = timedelta(minutes=5)
 OUTBOX_SUBJECT_PREFIX = "sa.execution.run."
+DSH_OUTBOX_SUBJECT_PREFIX = "sa.execution.dsh."
 
 
 def _now() -> datetime:
@@ -55,6 +58,18 @@ def _new_id() -> str:
 
 class IdempotencyConflict(ContractError):
     """同一幂等键提交了不同 payload。"""
+
+
+class EngineRunInProgress(ContractError):
+    """An external conversation already has an unfinished Run."""
+
+
+class EngineUnavailable(ContractError):
+    """The conversation's fixed engine is no longer configured."""
+
+
+class EngineModelUnavailable(ContractError):
+    """The conversation's bound model is missing, disabled or no longer compatible."""
 
 
 class VersionConflict(ContractError):
@@ -116,7 +131,8 @@ def create_run(
     conv = db.scalar(
         select(SuperAssistantConversation)
         .where(SuperAssistantConversation.id == conversation_id, SuperAssistantConversation.owner_id == owner_id)
-        .with_for_update()
+        # Keep admission serialized while allowing the terminal projection's FK check.
+        .with_for_update(key_share=True)
     )
     if conv is None:
         raise KeyError(conversation_id)
@@ -155,6 +171,25 @@ def create_run(
         if existing.payload_hash != payload_hash:
             raise IdempotencyConflict("idempotency_conflict")
         return existing, True
+    engine_revision = engine_model_id = None
+    if conv.execution_engine == DSH:
+        if (parent_run_id or join_policy != "all" or binding not in ({}, {"binding_mode": "direct_ui"})
+                or not conv.execution_ontology_id or conv.status != "active"):
+            raise ContractError("engine_requires_active_read_only_conversation")
+        if has_unfinished_run(db, conversation_id):
+            raise EngineRunInProgress("engine_run_in_progress")
+        runtime = dsh_runtime()
+        if runtime is None:
+            raise EngineUnavailable("engine_unavailable")
+        model = compatible_dsh_model(db, conv.model_config_id)
+        if model is None:
+            raise EngineModelUnavailable("dsh_model_unavailable")
+        # The Run carries its own binding from here: a later edit, disable or
+        # deletion of the entry is detected against this frozen revision.
+        engine_model_id, engine_revision = model.id, dsh_model_revision(runtime, model)
+        binding = {"binding_mode": "direct_ui", "ontology_id": conv.execution_ontology_id}
+    elif conv.execution_engine != BUILTIN:
+        raise EngineUnavailable("engine_unavailable")
     if parent_run_id:
         parent = _lock_run(db, parent_run_id)
         if parent.owner_id != owner_id or parent.conversation_id != conversation_id:
@@ -185,9 +220,14 @@ def create_run(
     elif mode not in {"direct_ui", "legacy"}:
         if mode != "assistant_child" or not binding.get("assistant_key"):
             raise ContractError("unknown binding_mode")
+    if conv.execution_engine == DSH:
+        latest_deadline = _now() + DSH_RUN_DEADLINE
+        deadline = min(_as_utc(deadline), latest_deadline) if deadline else latest_deadline
     run = ExecutionRun(
         id=_new_id(), owner_id=owner_id, conversation_id=conversation_id,
         parent_run_id=parent_run_id, execution_version="kernel.v1", status="queued",
+        execution_engine=conv.execution_engine, engine_config_revision=engine_revision,
+        engine_model_config_id=engine_model_id,
         goal=goal, deadline=deadline or (_now() + RUN_DEADLINE),
         idempotency_key=idempotency_key, payload_hash=payload_hash,
         binding_mode=mode, binding_snapshot_ref=json.dumps(binding, sort_keys=True),
@@ -198,9 +238,22 @@ def create_run(
     db.add(run)
     db.flush()
     command_id = _new_id()
+    created = {"execution_version": "kernel.v1", "conversation_id": conversation_id}
+    if run.execution_engine == DSH:
+        created.update(execution_engine=DSH, ontology_id=run.ontology_id)
+        if conv.title == "新会话" and not db.scalar(select(SuperAssistantMessage.id).where(
+            SuperAssistantMessage.conversation_id == conversation_id,
+            SuperAssistantMessage.role == "user",
+        ).limit(1)):
+            conv.title = goal.strip().replace("\n", " ")[:40]
+        conv.updated_at = _now()
+        db.add(SuperAssistantMessage(
+            id=f"dsh-input-{run.id}", conversation_id=conversation_id,
+            role="user", content=goal, status="complete", created_at=run.created_at,
+        ))
     append_event(
         db, run, event_type="run.created",
-        payload={"execution_version": "kernel.v1", "conversation_id": conversation_id},
+        payload=created,
         actor={"kind": "user"}, command_id=command_id, idempotency_key=idempotency_key,
     )
     if parent_run_id:
@@ -291,9 +344,10 @@ def _add_outbox(
     subject: str | None = None,
     payload: dict | None = None,
 ) -> ExecutionDispatchOutbox:
+    prefix = DSH_OUTBOX_SUBJECT_PREFIX if run.execution_engine == DSH else OUTBOX_SUBJECT_PREFIX
     row = ExecutionDispatchOutbox(
         id=_new_id(), command_id=command_id, run_id=run.id,
-        subject=subject or f"{OUTBOX_SUBJECT_PREFIX}{run.owner_id}", message_ref=message_ref,
+        subject=subject or f"{prefix}{run.owner_id}", message_ref=message_ref,
         payload=dict(payload or {}),
         status="pending", next_attempt_at=_now(),
     )
@@ -516,6 +570,8 @@ def control_run(
 ) -> ExecutionRun:
     run = _lock_run(db, run_id)
     _ensure_owner(run, owner_id)
+    if run.execution_engine != BUILTIN:
+        raise ContractError("engine_control_unsupported")
     command, replayed = record_command(
         db, run, kind=action, idempotency_key=idempotency_key,
         payload={"action": action, "expected_version": expected_version},
@@ -615,6 +671,8 @@ def append_input(
 ) -> InboxItem:
     run = _lock_run(db, run_id)
     _ensure_owner(run, owner_id)
+    if run.execution_engine != BUILTIN:
+        raise ContractError("engine_inputs_unsupported")
     if kind == "question_answer" and not question_id:
         raise ContractError("question_id is required for question_answer")
     existing = db.scalar(select(InboxItem).where(

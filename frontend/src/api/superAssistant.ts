@@ -23,6 +23,36 @@ export interface SuperConversation {
   /** 会话绑定的浏览器来源（后端 ConversationOut 已透出；未绑定为 null，
    *  面板回退默认的 managed） */
   browser_source_id?: string | null
+  /** 会话执行引擎：缺省按 builtin（旧返回与 mocked fixture 无此字段时同义） */
+  execution_engine?: string | null
+  /** DSH 会话绑定的本体 id（引擎选 DSH 时随创建提交；builtin 会话为 null） */
+  execution_ontology_id?: string | null
+}
+
+/** 平台内置引擎 key：旧会话/未启用 DSH 的部署均回落到它 */
+export const BUILTIN_ENGINE_KEY = 'builtin'
+
+/** DeepSeek Harness 引擎 key（requires_ontology=true，需绑定本体） */
+export const DSH_ENGINE_KEY = 'dsh'
+
+/** 解析会话执行引擎：execution_engine 缺省视为 builtin */
+export function conversationExecutionEngine(conversation: Pick<SuperConversation, 'execution_engine'> | null | undefined): string {
+  return conversation?.execution_engine || BUILTIN_ENGINE_KEY
+}
+
+/** 该会话是否走旧 Conversation 聊天流（悬浮窗/旧工具链仅对 builtin 会话可用） */
+export function isBuiltinSuperConversation(conversation: Pick<SuperConversation, 'execution_engine'>): boolean {
+  return conversationExecutionEngine(conversation) === BUILTIN_ENGINE_KEY
+}
+
+/** 执行引擎目录项（GET /super-assistant/execution-engines）：DSH 未启用时仅 builtin */
+export interface ExecutionEngine {
+  key: string
+  label: string
+  requires_ontology: boolean
+  /** DSH 项必带（可为空数组）：服务端判定兼容的模型配置 id，会话模型下拉据此
+   *  过滤原始启用 LLM 集合；builtin 项省略（builtin 沿用 usage-tags 过滤与默认回落） */
+  compatible_model_config_ids?: string[]
 }
 
 export interface SuperMessage {
@@ -332,6 +362,11 @@ export interface KernelRunView {
   current_inbox: KernelRunInboxItem[]
   calls: KernelRunCallSummary[]
   artifacts: KernelRunArtifactSummary[]
+  /** DSH Run 的累计回复文本（DSH 快照必带，初始可为空串）；kernel 长任务无此字段 */
+  assistant_text?: string | null
+  /** assistant_text 已覆盖到的 Run 事件 seq（非 version）：重放去重的基准。
+   *  快照可能领先重放游标，事件 seq 不大于该值或已应用 seq 的 delta 不得再拼接 */
+  assistant_text_seq?: number | null
 }
 
 export interface KernelRunSummary {
@@ -897,7 +932,13 @@ export interface AssistantWidgetConfig {
 
 export const superAssistantApi = {
   conversations: () => apiClientV2.get<SuperConversation[]>('/super-assistant/conversations'),
-  createConversation: (body: { title?: string; model_config_id?: string | null } = {}) =>
+  createConversation: (body: {
+    title?: string
+    model_config_id?: string | null
+    /** 执行引擎与绑定本体：仅在新建时提交（DSH 需本体；缺省 builtin 不必携带） */
+    execution_engine?: string
+    execution_ontology_id?: string | null
+  } = {}) =>
     apiClientV2.post<SuperConversation>('/super-assistant/conversations', body),
   updateConversation: (id: string, body: { title?: string; model_config_id?: string | null; status?: 'active' | 'archived' }) =>
     apiClientV2.patch<SuperConversation>(`/super-assistant/conversations/${id}`, body),
@@ -951,6 +992,8 @@ export const superAssistantApi = {
   createMulticaEntry: () =>
     apiClientV2.post<MulticaEntry>('/super-assistant/multica/entry'),
   streamChat,
+  /** 执行引擎目录：DSH 未启用（或部署未带）时只返回 builtin；加载失败由调用方静默降级 */
+  executionEngines: () => apiClientV2.get<ExecutionEngine[]>('/super-assistant/execution-engines'),
   /** kernel.v1 长任务 API；与旧 Conversation 流并行，调用方需自行保存 run_id/version。 */
   createKernelRun: (conversationId: string, body: {
     goal: string

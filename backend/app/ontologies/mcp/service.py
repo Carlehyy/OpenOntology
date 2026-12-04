@@ -91,7 +91,7 @@ def _require_active_user_with_menu(db: Session, user) -> None:
         raise McpError(403, "MENU_ACCESS_DENIED", "当前用户无本体助手权限")
 
 
-def authorize_request(db: Session, user, ontology_id: str) -> dict:
+def authorize_request(db: Session, user, ontology_id: str, *, include_read_scope: bool = False) -> dict:
     """MCP 会话初始化只读守卫：不改库、不建 profile、不提交。"""
     try:
         _require_active_user_with_menu(db, user)
@@ -101,13 +101,16 @@ def authorize_request(db: Session, user, ontology_id: str) -> dict:
             AgentProfile.ontology_id == ontology_id).first()
         if profile is not None and not profile.enabled:
             raise McpError(403, "profile_disabled", "该本体助手未启用")
-        return {
+        grant = {
             "ontologyId": ontology_id,
             "releaseId": context.release.id,
             "versionNumber": context.release.version_number,
             "sessionKind": MCP_SESSION_KIND,
             "sessionId": mcp_session_id(user, ontology_id),
         }
+        if include_read_scope:
+            grant["readScope"] = _scope_fingerprint(profile)
+        return grant
     except Exception as exc:  # noqa: BLE001 - 统一映射为 McpError
         raise _wrap_error(exc, db=db, ontology_id=ontology_id) from exc
 
@@ -216,8 +219,8 @@ def _verify_schema_cursor(token: str, user, ontology_id: str) -> dict:
 def _scope_fingerprint(profile) -> str:
     """授权指纹（对象/链接/属性 allowlist）——权限变化即游标失效。"""
     material = {
-        "objects": profile.allowed_object_type_ids,
-        "links": profile.allowed_link_type_ids,
+        "objects": getattr(profile, "allowed_object_type_ids", None),
+        "links": getattr(profile, "allowed_link_type_ids", None),
         "properties": getattr(profile, "allowed_properties", None),
     }
     return hashlib.sha256(_canonical(material).encode("utf-8")).hexdigest()

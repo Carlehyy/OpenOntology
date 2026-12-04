@@ -13,6 +13,7 @@ from app.data_channel.steward.browser_runtime import browser_manager
 from app.model_configs.models import ModelConfig
 from app.shared.database import SessionLocal
 from app.super_assistant import files_workspace
+from app.super_assistant.engines import DSH, lock_deletable_conversation, rebind_engine_model, require_builtin_chat, validate_conversation_engine
 from app.super_assistant.models import (
     SuperAssistantConversation,
     SuperAssistantMessage,
@@ -146,12 +147,18 @@ def create_conversation(
     db: Session,
     current_user: User,
 ) -> SuperAssistantConversation:
+    validate_conversation_engine(
+        db, current_user, body.execution_engine,
+        body.execution_ontology_id, body.model_config_id,
+    )
     if body.model_config_id:
         _enabled_model(db, body.model_config_id)
     item = SuperAssistantConversation(
         owner_id=current_user.id,
         title=body.title.strip() or "新会话",
         model_config_id=body.model_config_id,
+        execution_engine=body.execution_engine,
+        execution_ontology_id=body.execution_ontology_id,
     )
     db.add(item)
     db.commit()
@@ -175,7 +182,9 @@ def update_conversation(
     if body.title is not None:
         item.title = body.title.strip()
     if "model_config_id" in body.model_fields_set:
-        if body.model_config_id:
+        if item.execution_engine == DSH:
+            rebind_engine_model(db, item, body.model_config_id)
+        elif body.model_config_id:
             _enabled_model(db, body.model_config_id)
         item.model_config_id = body.model_config_id
     if body.status is not None:
@@ -197,6 +206,7 @@ def delete_conversation(
         current_user.id,
         conversation_id,
     )
+    lock_deletable_conversation(db, item)
     try:
         # 先释放浏览器会话再删库（与 steward 同序）；运行时故障不阻断删除
         browser_manager.close(conversation_id)
@@ -328,6 +338,7 @@ def chat(
         current_user.id,
         conversation_id,
     )
+    require_builtin_chat(conversation)
     _reap_stale_streaming(db, conversation.id)
     active = db.query(SuperAssistantMessage).filter(
         SuperAssistantMessage.conversation_id == conversation.id,
@@ -407,6 +418,7 @@ def cancel_chat(
         current_user.id,
         conversation_id,
     )
+    require_builtin_chat(conversation)
     active = db.query(SuperAssistantMessage).filter(
         SuperAssistantMessage.conversation_id == conversation.id,
         SuperAssistantMessage.role == "assistant",

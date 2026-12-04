@@ -83,6 +83,16 @@ def _wrap(exc: Exception) -> FacadeError:
     return FacadeError(500, "facade_error", str(exc))
 
 
+def authorize_external_read(db: Session, user, ontology_id: str) -> tuple[str, str]:
+    from app.ontologies.mcp.service import McpError, authorize_request
+
+    try:
+        grant = authorize_request(db, user, ontology_id, include_read_scope=True)
+    except McpError as exc:
+        raise FacadeError(exc.status, exc.code, exc.message, **exc.extra) from exc
+    return grant["releaseId"], grant["readScope"]
+
+
 def catalog_search(db: Session, user, *, query=None, cursor=None) -> dict:
     from app.ontologies.agent_runtime.catalog import catalog_search as search
     try:

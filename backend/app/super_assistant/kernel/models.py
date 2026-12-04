@@ -36,6 +36,15 @@ class ExecutionRun(Base):
     conversation_id: Mapped[str] = mapped_column(String, ForeignKey("super_assistant_conversations.id", ondelete="CASCADE"), nullable=False)
     parent_run_id: Mapped[str | None] = mapped_column(String, ForeignKey("super_assistant_execution_runs.id", ondelete="SET NULL"), nullable=True)
     execution_version: Mapped[str] = mapped_column(String(32), nullable=False, default="kernel.v1")
+    execution_engine: Mapped[str] = mapped_column(String(32), nullable=False, default="builtin", server_default="builtin")
+    engine_config_revision: Mapped[str | None] = mapped_column(String(64), nullable=True)
+    # The Model Management entry a Run was admitted with. Deliberately not a
+    # foreign key: the audit of a finished Run must survive the entry's deletion.
+    engine_model_config_id: Mapped[str | None] = mapped_column(String, nullable=True)
+    engine_started_at: Mapped[datetime | None] = mapped_column(DateTime, nullable=True)
+    engine_access_hash: Mapped[str | None] = mapped_column(String(64), nullable=True)
+    engine_text: Mapped[str | None] = mapped_column(Text, nullable=True)
+    engine_text_seq: Mapped[int | None] = mapped_column(Integer, nullable=True)
     status: Mapped[str] = mapped_column(String(32), nullable=False, default="queued", index=True)
     cancel_reason: Mapped[str | None] = mapped_column(String(16), nullable=True)
     cancel_deadline: Mapped[datetime | None] = mapped_column(DateTime, nullable=True)

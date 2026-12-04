@@ -71,6 +71,7 @@ _AUTOLOOP_DISPATCH_DURABLE = "super-assistant-autoloop-dispatch"
 _TASK_INSTANCES_CONTROL_DURABLE = "task-instances-control"
 _ONTOLOGY_ASSISTANT_RUN_DURABLE = "ontology-assistant-run-executor"
 _EXECUTION_KERNEL_DURABLE = "sa-kernel-v1"
+_EXECUTION_DSH_DURABLE = "sa-dsh-v1"
 _EXECUTION_CALL_DURABLE = "sa-call-v1"
 _EXECUTION_RECONCILER_DURABLE = "sa-reconciler-v1"
 _PLUGIN_RUNNER_REPLY_DURABLE = "sa-plugin-reply-v1"
@@ -299,20 +300,14 @@ def _handler_registry():
     # 任务实例控制面的消费归属：生产部署中由 task_worker 服务独占消费
     # （挂 docker.sock 的容器执行体）；本进程设 TASK_INSTANCES_CONTROL_EXCLUDE
     # 后让出该 subject，避免同一 durable 在无 sock 的进程间负载均衡。
-    import os as _os
-
-    if _os.environ.get("TASK_INSTANCES_CONTROL_EXCLUDE") != "1":
+    if os.environ.get("TASK_INSTANCES_CONTROL_EXCLUDE") != "1":
         entries.append(
             (TASK_INSTANCES_CONTROL_SUBJECT,
              _TASK_INSTANCES_CONTROL_DURABLE,
              task_instances_executor.run_control_message))
     entries.append((INTEGRATED_SYNC_SUBJECT, _INTEGRATED_SYNC_DURABLE,
                     _run_integrated_sync_message))
-    is_task_worker = (
-        _os.environ.get("TASK_INSTANCES_EXECUTOR") == "docker"
-        and _os.environ.get("TASK_INSTANCES_CONTROL_EXCLUDE") != "1"
-    )
-    if not is_task_worker:
+    if not _is_task_worker():
         entries.append((
             ONTOLOGY_ASSISTANT_RUN_SUBJECT,
             _ONTOLOGY_ASSISTANT_RUN_DURABLE,
@@ -452,18 +447,27 @@ async def _run_plugin_runner_reply_message(payload: dict) -> None:
         db.close()
 
 
+def _is_task_worker() -> bool:
+    return os.environ.get("TASK_INSTANCES_EXECUTOR") == "docker" and os.environ.get("TASK_INSTANCES_CONTROL_EXCLUDE") != "1"
+
+
 def _execution_handler_registry():
     """kernel.v1 使用独立 stream，但复用本 executor 进程和并发治理。"""
     from app.data_channel.pipeline_tasks.dispatch import (
         EXECUTION_CALL_SUBJECT,
+        EXECUTION_DSH_SUBJECT,
         EXECUTION_RECONCILE_SUBJECT,
         EXECUTION_RUN_SUBJECT,
     )
-    return (
+    entries = [
         (EXECUTION_RUN_SUBJECT, _EXECUTION_KERNEL_DURABLE, _run_kernel_execution_message),
         (EXECUTION_CALL_SUBJECT, _EXECUTION_CALL_DURABLE, _run_kernel_call_message),
         (EXECUTION_RECONCILE_SUBJECT, _EXECUTION_RECONCILER_DURABLE, _run_kernel_reconcile_message),
-    )
+    ]
+    # The production task_worker does not carry the SDK or model credentials.
+    if not _is_task_worker():
+        entries.append((EXECUTION_DSH_SUBJECT, _EXECUTION_DSH_DURABLE, _run_kernel_execution_message))
+    return tuple(entries)
 
 
 class PipelineExecutor:
@@ -481,6 +485,7 @@ class PipelineExecutor:
         self._assistant_semaphore = asyncio.Semaphore(
             self._assistant_concurrency
         )
+        self._dsh_semaphore = asyncio.Semaphore(self._assistant_concurrency)
         self._shutdown = asyncio.Event()
         self._in_flight: set[asyncio.Task] = set()
 
@@ -623,6 +628,7 @@ class PipelineExecutor:
             ONTOLOGY_ASSISTANT_RUN_SUBJECT,
             PIPELINE_STREAM,
             ensure_pipeline_stream,
+            EXECUTION_DSH_SUBJECT,
             EXECUTION_STREAM,
             ensure_execution_stream,
         )
@@ -680,11 +686,11 @@ class PipelineExecutor:
                 logger.info(
                     "kernel executor 已订阅 %s（durable=%s）", subject, durable,
                 )
-                loops.append(
-                    asyncio.ensure_future(
-                        self._fetch_loop(subscription, handler, subject)
-                    )
+                lane = (
+                    {"semaphore": self._dsh_semaphore, "batch_size": self._assistant_concurrency}
+                    if subject == EXECUTION_DSH_SUBJECT else {}
                 )
+                loops.append(asyncio.ensure_future(self._fetch_loop(subscription, handler, subject, **lane)))
             reply_subscription = await js.pull_subscribe(
                 f"{PLUGIN_RUNNER_REPLY_PREFIX}*",
                 durable=_PLUGIN_RUNNER_REPLY_DURABLE,
