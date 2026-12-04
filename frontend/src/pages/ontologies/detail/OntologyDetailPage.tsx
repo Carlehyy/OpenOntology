@@ -163,13 +163,13 @@ export default function OntologyDetailPage() {
   return (
     <div className={`onto-glass-root onto-glass-root--flat flex flex-col gap-4 ${
       // 滚动模型两档:总览目标单屏、结构为画布式,二者固定视口+内容区内滚;
-      // 治理/映射/实例为自然文档流,装进页内滚动容器(页头吸附保持可达)。
+      // 治理/实例随内容滚动；映射清单在表格内滚动，极矮视口仍可滚动到表格。
       // overflow-y 单独设 auto 时 overflow-x 会被计算成 auto,行内溢出会变成
       // 页面横向滚动条,文档流页统一显式 overflow-x-hidden。
       activeGroup === 'overview' || activeGroup === 'design'
         // 总览与结构:固定视口+内容区内滚(总览目标单屏,结构为画布式)
         ? 'h-full min-h-0 overflow-hidden'
-        // 治理/映射/实例:自然文档流装进页内滚动容器,页头吸附保持可达(吸顶条件见头部)
+        // 治理/映射/实例:页头吸附，溢出时允许滚动到下方控件。
         : 'h-full min-h-0 overflow-y-auto overflow-x-hidden'
     }`}>
       {/* ═══ 功能导航与低频操作(文档流页签下头部吸附保持可达) ═══ */}
@@ -308,8 +308,8 @@ export default function OntologyDetailPage() {
           <ModelStructureView ontologyId={id!} ontologyName={ontology.name} />
         </div>
       ) : activeGroup === 'data-mapping' ? (
-        /* 数据映射:同治理页自然文档流,内容多高页面就多高,页面级滚动 */
-        <div data-testid="ontology-detail-content" className="onto-glass-in pb-4">
+        /* 数据映射清单按页头下方的可用高度布局，表格主体负责滚动。 */
+        <div data-testid="ontology-detail-content" className="onto-glass-in min-h-0 flex-1 pb-4">
           <DataMappingOverview ontologyId={id!} />
         </div>
       ) : activeGroup === 'data' ? (

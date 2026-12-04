@@ -53,8 +53,7 @@
 .dmo-card {
   width: 100%;
   /* 对齐「本体总览·本体概况」卡片的观感语言（overview-panel）：
-     细边框、14px 圆角、无投影、近白底。
-     工作区视图互斥（画布/清单二选一）：卡片随内容自然撑高，页面纵向滚动 */
+     细边框、14px 圆角、无投影、近白底。 */
   border: 1px solid var(--dmo-line);
   border-radius: 14px;
   display: flex;
@@ -63,6 +62,10 @@
   overflow: hidden;
   color: var(--dmo-ink);
   background: var(--dmo-surface);
+}
+.dmo-card[data-view="list"] {
+  height: 100%;
+  min-height: min-content;
 }
 .dmo-card button, .dmo-card input, .dmo-preview-dialog button, .dmo-preview-dialog select { font: inherit; }
 .dmo-card button:focus-visible, .dmo-card a:focus-visible, .dmo-card [role="button"]:focus-visible { outline: 2px solid var(--color-ring); outline-offset: 2px; }
@@ -140,7 +143,7 @@
 .dmo-flow-empty span { max-width: 460px; color: var(--dmo-faint); font-size: 12px; line-height: 1.6; }
 
 /* ═══ 工作区：映射清单（默认）/ 数据供给全景（切换）二选一渲染 ═══
-   清单六列网格随页面纵向滚动；全景独占画布视图高度。
+   清单仅滚动行区，标题、筛选和列头固定；全景使用独立画布高度。
    清单仍是容器查询的容器：行网格的紧凑档位跟「清单宽」走；
    窄屏 ≤700px 的整行换版式由视口媒体查询负责（见文件末尾）。 */
 .dmo-workspace {
@@ -154,7 +157,7 @@
   container: dmoRegister / inline-size;
   min-width: 0;
   min-height: 0;
-  flex: none;
+  flex: 1 1 auto;
   display: flex;
   flex-direction: column;
   background: var(--dmo-panel);
@@ -173,11 +176,23 @@
 .dmo-filters button:hover { color: var(--dmo-text); background: var(--dmo-hover-bg); }
 .dmo-filters button[data-active="true"] { border-color: var(--dmo-teal-line); color: var(--dmo-teal-ink); background: var(--dmo-teal-bg); }
 .dmo-table-head, .dmo-map-row { display: grid; grid-template-columns: minmax(190px,1.25fr) minmax(155px,1fr) 100px 82px 108px 18px; align-items: center; gap: 10px; }
-.dmo-table-head { min-height: 36px; padding: 0 15px; border-bottom: 1px solid var(--dmo-line-soft); flex: none; color: var(--dmo-subtle); background: var(--dmo-workspace-bg); font-size: 11px; font-weight: 700; }
-/* 清单行容器：卡片自然高度下列表随页面滚动；窄带限高场景下保留内部细滚动条 */
-.dmo-row-list { min-height: 0; flex: 1 1 auto; overflow-y: auto; overflow-x: hidden; overscroll-behavior: contain; scrollbar-color: #c7d1d6 transparent; scrollbar-width: thin; }
+.dmo-table-head { position: sticky; top: 0; z-index: 1; min-height: var(--dmo-table-head-height); padding: 0 15px; border-bottom: 1px solid var(--dmo-line-soft); color: var(--dmo-subtle); background: var(--dmo-workspace-bg); font-size: 11px; font-weight: 700; }
+/* 极矮视口也留出一行空间。height: 0 让行数不参与卡片最小高度计算。 */
+.dmo-row-list {
+  --dmo-table-head-height: 36px;
+  --dmo-row-height: 68px;
+  height: 0;
+  min-height: calc(var(--dmo-row-height) + var(--dmo-table-head-height));
+  flex: 1 1 auto;
+  overflow-y: auto;
+  overflow-x: hidden;
+  overscroll-behavior: contain;
+  scroll-padding-top: var(--dmo-table-head-height);
+  scrollbar-color: #c7d1d6 transparent;
+  scrollbar-width: thin;
+}
 .dmo-table-head span:nth-child(3), .dmo-table-head span:nth-child(4) { text-align: center; }
-.dmo-map-row { width: 100%; min-height: 68px; padding: 8px 15px; border: 0; border-bottom: 1px solid var(--dmo-line-soft); color: inherit; text-align: left; background: var(--dmo-cell-bg); cursor: pointer; transition: background-color .16s ease, box-shadow .16s ease; }
+.dmo-map-row { width: 100%; min-height: var(--dmo-row-height); padding: 8px 15px; border: 0; border-bottom: 1px solid var(--dmo-line-soft); color: inherit; text-align: left; background: var(--dmo-cell-bg); cursor: pointer; transition: background-color .16s ease, box-shadow .16s ease; }
 .dmo-map-row:hover { background: var(--dmo-hover-bg); }
 .dmo-map-row[data-selected="true"] { position: relative; background: var(--dmo-selected-bg); box-shadow: inset 3px 0 var(--dmo-teal); }
 .dmo-map-row[data-selected="true"]::after { content: ''; position: absolute; inset: 0 0 0 auto; width: 1px; background: var(--dmo-teal-line); }
@@ -218,7 +233,7 @@
 .dmo-status[data-status="missing-source"] { color: var(--dmo-danger-ink); background: var(--dmo-danger-bg); }
 .dmo-row-arrow { color: var(--dmo-faint); transition: color .16s ease, transform .16s ease; }
 .dmo-map-row:hover .dmo-row-arrow, .dmo-map-row[data-selected="true"] .dmo-row-arrow { color: var(--dmo-teal-ink); transform: translateX(2px); }
-.dmo-list-empty { min-height: 220px; display: flex; flex-direction: column; align-items: center; justify-content: center; gap: 7px; color: var(--dmo-muted); font-size: 13px; }
+.dmo-list-empty { min-height: min(220px, calc(100% - var(--dmo-table-head-height))); display: flex; flex-direction: column; align-items: center; justify-content: center; gap: 7px; color: var(--dmo-muted); font-size: 13px; }
 .dmo-list-empty svg { color: var(--dmo-faint); }
 .dmo-list-empty--onboarding b { color: var(--dmo-text); font-size: 13px; }
 .dmo-list-empty--onboarding span { color: var(--dmo-subtle); font-size: 12px; }
@@ -410,6 +425,7 @@
   /* summary 已改为 flex 换行（KPI 带自动折行），无需栅格降档 */
   .dmo-kpis > div { padding: 0 9px; }
   .dmo-register-head { align-items: flex-start; flex-direction: column; }
+  .dmo-register-title { flex: none; }
   .dmo-register-actions { width: 100%; }
   .dmo-search { margin-left: auto; }
 }
@@ -420,8 +436,9 @@
   .dmo-register-actions { align-items: stretch; flex-direction: column; }
   .dmo-filters { flex-wrap: wrap; }
   .dmo-search { width: 100%; }
+  .dmo-row-list { --dmo-table-head-height: 0px; --dmo-row-height: 78px; }
   .dmo-table-head { display: none; }
-  .dmo-map-row { grid-template-columns: minmax(150px,1fr) 92px 18px; min-height: 78px; }
+  .dmo-map-row { grid-template-columns: minmax(150px,1fr) 92px 18px; }
   .dmo-dataset-cell { display: none; }
   .dmo-field-cell { align-items: flex-start; }
   .dmo-instance-cell { display: none; }

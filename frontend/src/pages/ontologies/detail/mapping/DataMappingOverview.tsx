@@ -880,7 +880,7 @@ export default function DataMappingOverview({ ontologyId }: { ontologyId: string
   }
 
   return (
-    <section className="dmo-card">
+    <section className="dmo-card" data-view={viewMode}>
       <header className="dmo-summary">
         <div className={`dmo-readiness ${allHealthy ? 'is-ready' : ''}`}>
           <span>{allHealthy ? <CheckCircle2 size={20} /> : <AlertTriangle size={20} />}</span>
@@ -924,10 +924,8 @@ export default function DataMappingOverview({ ontologyId }: { ontologyId: string
         </div>
       </header>
 
-      {/* ═══ 工作区视图互斥：映射清单（默认操作视图）/ 数据供给全景（按需切换）═══
-          二者不再同屏纵向堆叠争夺空间：清单视图整页铺满可操作行，
-          画布视图独占高度给足全景；选择按本体记 sessionStorage。 */}
-      <div className="dmo-workspace" data-view={viewMode}>
+      {/* 清单与全景画布二选一，选择按本体记录。 */}
+      <div className="dmo-workspace">
         {viewMode === 'panorama' ? (
           <section className="dmo-flow" aria-label="数据供给全景">
             {mappedFlowCount === 0 ? (
@@ -977,10 +975,10 @@ export default function DataMappingOverview({ ontologyId }: { ontologyId: string
               </label>
             </div>
           </div>
-          <div className="dmo-table-head" aria-hidden="true">
-            <span>本体元素</span><span>真实数据来源</span><span>字段连接</span><span>实例产出</span><span>当前状态</span><i />
-          </div>
           <div className="dmo-row-list">
+            <div className="dmo-table-head" aria-hidden="true">
+              <span>本体元素</span><span>真实数据来源</span><span>字段连接</span><span>实例产出</span><span>当前状态</span><i />
+            </div>
             {filteredRows.map((row, _index) => {
               const active = dialogRow?.key === row.key
               const rowReview = worstReviewState(row.datasets)

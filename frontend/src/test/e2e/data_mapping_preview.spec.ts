@@ -7,7 +7,7 @@ interface MockOptions {
   withUnmappedObject?: boolean
   /** 追加第二条映射（日志类型，同源数据集）：全景出现 1 数据资产卡 + 2 本体元素卡 */
   withSecondMappedObject?: boolean
-  /** 生成 24 个对象实体与映射：清单长列表，验证卡片内细滚动与整页单页 */
+  /** 生成 24 个额外的对象实体及其映射，验证长清单滚动。 */
   manyRows?: boolean
   noMappings?: boolean
   darkTheme?: boolean
@@ -230,7 +230,7 @@ test('数据源眼睛按钮打开分页预览，宽表提供横向滚动', async
   expect(Math.abs(filtersBox!.y + filtersBox!.height / 2 - (searchBox!.y + searchBox!.height / 2))).toBeLessThan(2)
   await expect(page.locator('.dmo-target-cell b').first()).toHaveCSS('font-size', '13px')
   await expect(page.locator('.dmo-target-cell small').first()).toHaveCSS('font-size', '11px')
-  // 自然文档流：卡片/清单不做内嵌滚动，内容多高页面就多高；页面级滚动只发生在根容器
+  // 行数较少时，清单主体和卡片都没有纵向滚动条。
   await expect(page.locator('.dmo-card')).not.toHaveCSS('overflow-y', 'auto')
   expect(await page.locator('.dmo-row-list').evaluate(element => element.scrollHeight <= element.clientHeight + 1)).toBeTruthy()
   expect(await page.evaluate(() => document.documentElement.scrollHeight <= window.innerHeight + 1)).toBeTruthy()
@@ -430,29 +430,71 @@ test('各视口宽度下数据映射页均不出现水平滚动条', async ({ pa
   }
 })
 
-test('对象与关系很多时两视图各自完整呈现：清单随内容撑高、画布独占视口高度', async ({ page }) => {
+test('长清单仅在表格主体内滚动，仍可筛选、打开血缘详情和切换画布', async ({ page }) => {
   await mockMappingPreview(page, { manyRows: true })
   await page.setViewportSize({ width: 1440, height: 800 })
   await page.goto('/#/ontologies/ontology-preview?tab=data-mapping', { waitUntil: 'domcontentloaded' })
   await expect(page.getByText('映射结果清单')).toBeVisible()
-  await expect(page.getByText('批量对象01')).toBeVisible()
+  await expect(page.locator('.dmo-map-row')).toHaveCount(25)
 
-  // 清单视图（默认）：卡片随内容自然撑高，行多时页面级滚动可达末行
-  const viewportHeight = page.viewportSize()?.height ?? 800
-  const card = page.locator('.dmo-card')
-  const cardBox = await card.boundingBox()
-  expect(cardBox!.height).toBeGreaterThan(viewportHeight - 200)
-
-  // 清单不承担内部滚动（自然高度，仅容忍亚像素级伪差）：末行经页面滚动可达，
-  // 表头/筛选行仍随清单呈现
   const rowList = page.locator('.dmo-row-list')
-  expect(await rowList.evaluate(element => element.scrollHeight - element.clientHeight < 24)).toBeTruthy()
-  await rowList.getByText('批量对象24').scrollIntoViewIfNeeded()
-  await expect(rowList.getByText('批量对象24')).toBeInViewport()
-  await expect(page.locator('.dmo-table-head')).toBeVisible()
+  const lastRow = rowList.getByRole('button', { name: /批量对象24/ })
+  const pageRoot = page.locator('.onto-glass-root')
+  const search = page.getByRole('textbox', { name: '搜索本体元素或数据集' })
 
-  // 切到全景画布：清单不在场，画布独占且高度给足（旧纵向三段仅 300-430px），
-  // 25 个本体元素卡 + 1 个数据资产卡全部渲染
+  const pageOverflow = () => pageRoot.evaluate(element => element.scrollHeight - element.clientHeight)
+  const pageScroll = () => pageRoot.evaluate(element => element.scrollTop)
+  const tableHead = rowList.locator('.dmo-table-head')
+
+  for (const viewport of [{ width: 1440, height: 800 }, { width: 960, height: 680 }, { width: 390, height: 640 }]) {
+    await page.setViewportSize(viewport)
+    await expect.poll(() => rowList.evaluate(element => element.scrollHeight - element.clientHeight)).toBeGreaterThan(1)
+    await rowList.evaluate(element => { element.scrollTop = 0 })
+    if (viewport.width > 700) await expect.poll(pageOverflow).toBeLessThanOrEqual(1)
+    await rowList.hover()
+    const pageScrollBeforeWheel = await pageScroll()
+    await expect(lastRow).not.toBeInViewport()
+    await page.mouse.wheel(0, 3000)
+    await expect(lastRow).toBeInViewport()
+    await expect.poll(() => rowList.evaluate(element => element.scrollTop)).toBeGreaterThan(0)
+    await expect.poll(pageScroll).toBe(pageScrollBeforeWheel)
+    await expect(search).toBeInViewport()
+    if (viewport.width > 700) {
+      await expect(page.getByTestId('ontology-detail-header')).toBeInViewport()
+      await expect(tableHead).toBeInViewport()
+      expect(await tableHead.evaluate(element => {
+        const { left, top, width, height } = element.getBoundingClientRect()
+        return element.contains(document.elementFromPoint(left + width / 2, top + height / 2))
+      })).toBeTruthy()
+    } else {
+      // 窄屏固定区占用较多高度，页面的滚动距离不应随清单行数变化。
+      const overflowWithManyRows = await pageOverflow()
+      await search.fill('批量对象24')
+      await expect(rowList.getByRole('button')).toHaveCount(1)
+      expect(await pageOverflow()).toBeLessThanOrEqual(overflowWithManyRows + 1)
+      expect(overflowWithManyRows).toBeLessThanOrEqual(await pageOverflow() + 1)
+      await search.clear()
+      await expect(rowList.getByRole('button')).toHaveCount(25)
+    }
+
+    await search.fill('不存在的本体元素')
+    await expect(page.getByText('没有符合条件的映射')).toBeInViewport()
+    await search.clear()
+    await expect(rowList.getByRole('button')).toHaveCount(25)
+  }
+
+  await page.setViewportSize({ width: 1440, height: 800 })
+  await search.fill('批量对象24')
+  await expect(rowList.getByRole('button')).toHaveCount(1)
+  await expect.poll(() => rowList.evaluate(element => element.scrollHeight - element.clientHeight)).toBeLessThanOrEqual(1)
+  await lastRow.click()
+  const lineage = page.getByRole('dialog', { name: '批量对象24', exact: true })
+  await expect(lineage).toBeVisible()
+  await page.keyboard.press('Escape')
+  await expect(lineage).toHaveCount(0)
+  await search.clear()
+  await expect(rowList.getByRole('button')).toHaveCount(25)
+
   await page.getByRole('group', { name: '切换视图' }).getByRole('button', { name: '全景画布' }).click()
   const chart = page.getByTestId('mapping-chain-panorama')
   await expect(chart).toBeVisible()
