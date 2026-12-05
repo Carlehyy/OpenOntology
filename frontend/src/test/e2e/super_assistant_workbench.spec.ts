@@ -1337,6 +1337,8 @@ interface AutoLoopMockOptions {
   events?: AutoLoopEventDetail[]
   /** 事件流水列表行（GET /event-traces）：一行对应一条回执 */
   traces?: AutoLoopEventTrace[]
+  /** 列表每页行数：夹具默认每页一行以驱动游标分页契约，需要同页多行（排序、计数）的用例显式调大 */
+  tracePageSize?: number
   /** 按事件 ID 覆盖 trace 详情；null 表示无回执（客户端应回落 GET /events/:id） */
   traceDetails?: Record<string, Partial<AutoLoopTraceDetail> | null>
   ruleMutation?: (path: string, body: Record<string, unknown>, call: number) => { status?: number; detail?: string; delay?: Promise<void> }
@@ -1452,7 +1454,8 @@ async function mockAutoLoop(page: Page, options: AutoLoopMockOptions = {}) {
     }
     if (path === '/event-traces') {
       eventQueries.push(url.searchParams)
-      // 夹具固定每页一行：用两行数据即可驱动游标分页契约（limit 仍按客户端原样记录）。
+      // 夹具默认固定每页一行：用两行数据即可驱动游标分页契约（limit 仍按客户端原样记录）。
+      const size = options.tracePageSize ?? 1
       const page = Number(url.searchParams.get('cursor')?.match(/^event-page-(\d+)$/)?.[1] ?? 1)
       const filtered = traces.filter(item => (!url.searchParams.get('source') || item.source.kind === url.searchParams.get('source'))
         && (!url.searchParams.get('sourceSystem') || item.source.system === url.searchParams.get('sourceSystem'))
@@ -1461,7 +1464,8 @@ async function mockAutoLoop(page: Page, options: AutoLoopMockOptions = {}) {
         && (!url.searchParams.get('ruleId') || item.rule?.id === url.searchParams.get('ruleId'))
         && (!url.searchParams.get('scheduledTaskId') || item.scheduledTaskId === url.searchParams.get('scheduledTaskId'))
         && (!url.searchParams.get('scheduledRunId') || item.scheduledRunId === url.searchParams.get('scheduledRunId')))
-      return json(route, { items: filtered.slice(page - 1, page), nextCursor: page < filtered.length ? `event-page-${page + 1}` : null, hasMore: page < filtered.length })
+      const hasMore = page * size < filtered.length
+      return json(route, { items: filtered.slice((page - 1) * size, page * size), nextCursor: hasMore ? `event-page-${page + 1}` : null, hasMore })
     }
     const traceMatch = path.match(/^\/event-traces\/([^/]+)$/)
     if (traceMatch) {
@@ -1536,7 +1540,7 @@ async function openRuleMenu(page: Page, dialog: Locator, ruleId: string) {
 }
 /** 低频字段分组（默认折叠，点 summary 开合，字段出错时自动展开）。 */
 const disclosure = (dialog: Locator, key: 'advanced' | 'equals' | 'binding') => dialog.locator(`details[data-rule-routing-disclosure="${key}"]`)
-/** 事件流水「更多筛选」展开后的表单（内联渲染在筛选头下方，路由结果 / 流水规则下拉与文本条件都在其中）。 */
+/** 事件流水「更多筛选」展开后的表单（内联渲染在筛选头下方，处理方 / 路由规则下拉与文本条件都在其中）。 */
 const advancedFilterForm = (dialog: Locator) => dialog.getByRole('form', { name: '高级筛选' })
 /** 已应用条件列表：每条条件带「移除筛选：{条件名}」按钮，末尾是「清除筛选」。 */
 const appliedConditions = (dialog: Locator) => dialog.getByRole('list', { name: '已应用条件' })
@@ -1701,7 +1705,7 @@ test('AutoLoop 模拟：规则与详情错误可恢复，失败保存保留表�
   await rules.getByRole('tab', { name: '路由规则', exact: true }).click()
   await expect(rules.getByRole('alert')).toContainText('模拟规则读取中断')
   failRuleReads = false
-  await rules.getByRole('button', { name: '刷新', exact: true }).click()
+  await rules.getByRole('button', { name: '刷新规则列表', exact: true }).click()
   await expect(rules.getByRole('alert')).toHaveCount(0)
   await rules.getByRole('button', { name: '新建规则', exact: true }).click()
   await rules.getByRole('textbox', { name: '规则名称', exact: true }).fill('失败后保留的规则')
@@ -1755,12 +1759,12 @@ test('AutoLoop 模拟：规则创建编辑、预览隔离、排序启停删除�
   expect(api.rulePatches.at(-1)).toMatchObject({ path: '/rules/r-b', body: { name: '规则乙修订', expectedVersion: 5 } })
   await dialog.getByRole('button', { name: '新建规则', exact: true }).click()
   await dialog.getByRole('textbox', { name: '规则名称', exact: true }).fill('草稿规则')
-  // 来源 Key 属低频条件，收在默认折叠的分组内：点 summary 展开后才可填写
+  // 来源身份属低频条件，收在默认折叠的分组内：点 summary 展开后才可填写
   await disclosure(dialog, 'advanced').locator('summary').click()
-  await dialog.getByRole('textbox', { name: '来源 Key 标识（已验证）', exact: true }).fill('key-fixture')
+  await dialog.getByRole('textbox', { name: '来源身份（已验证）', exact: true }).fill('key-fixture')
   await dialog.getByRole('textbox', { name: '任务标题', exact: true }).fill('{{title}}')
   await dialog.getByRole('textbox', { name: '任务描述', exact: true }).fill('{{body}}')
-  await dialog.getByRole('button', { name: '试渲染模板（不创建任务）', exact: true }).click()
+  await dialog.getByRole('button', { name: '预览效果', exact: true }).click()
   const preview = dialog.getByRole('region', { name: '模板预览结果' })
   await expect(preview).toContainText('模板预览结果（未保存草稿）')
   await expect(preview).toContainText('指派：assistant-fixture · 绑定：ISS-42')
@@ -1785,13 +1789,13 @@ test('AutoLoop 模拟：规则创建编辑、预览隔离、排序启停删除�
   await expect(ruleRow('草稿规则')).toHaveCount(0)
   await expect(dialog.getByRole('button', { name: '新建规则', exact: true })).toBeFocused()
   expect(api.ruleDeletes).toEqual([draftId])
-  await dialog.getByRole('button', { name: '导入助手草稿（JSON）', exact: true }).click()
-  await dialog.getByRole('textbox', { name: '助手规则草稿 JSON' }).fill('{"name":"不完整"}')
+  await dialog.getByRole('button', { name: '导入规则草稿', exact: true }).click()
+  await dialog.getByRole('textbox', { name: '规则草稿 JSON' }).fill('{"name":"不完整"}')
   await dialog.getByRole('button', { name: '导入并审阅' }).click()
   await expect(dialog.getByRole('alert').filter({ hasText: '草稿须包含' })).toBeVisible()
-  // 助手草稿即便声明 enabled:true，导入审阅同样默认停用（空条件会接管全部入站事件）
+  // 规则草稿即便声明 enabled:true，导入审阅同样默认停用（空条件会接管全部入站事件）
   const draft: AutoLoopRuleCreate = { name: '助手建议规则', enabled: true, position: 2, match: {}, titleTemplate: '{{title}}', descriptionTemplate: '{{body}}' }
-  await dialog.getByRole('textbox', { name: '助手规则草稿 JSON' }).fill(JSON.stringify(draft))
+  await dialog.getByRole('textbox', { name: '规则草稿 JSON' }).fill(JSON.stringify(draft))
   await dialog.getByRole('button', { name: '导入并审阅' }).click()
   const imported = dialog.getByRole('textbox', { name: '规则名称', exact: true })
   await expect(imported).toHaveValue('助手建议规则')
@@ -1818,7 +1822,7 @@ test('规则路由：字段校验定位、中文 JSON 错误与草稿错误隔�
   await dialog.getByRole('button', { name: '新建规则', exact: true }).click()
   const name = dialog.getByRole('textbox', { name: '规则名称', exact: true })
   const save = dialog.getByRole('button', { name: '保存规则', exact: true })
-  // 低频字段分组默认折叠（高级条件 / 字段等值 / 显式关联），summary 可达
+  // 低频字段分组默认折叠（高级条件 / 字段精确匹配 / 显式关联），summary 可达
   for (const key of ['advanced', 'equals', 'binding'] as const) {
     await expect(disclosure(dialog, key)).toHaveJSProperty('open', false)
     await expect(disclosure(dialog, key).locator('summary')).toBeVisible()
@@ -1830,35 +1834,30 @@ test('规则路由：字段校验定位、中文 JSON 错误与草稿错误隔�
   await name.fill('校验草稿')
   // 匹配顺序由规则列表管理：表单内不再提供顺序输入
   await expect(dialog.getByRole('spinbutton', { name: '匹配顺序', exact: true })).toHaveCount(0)
-  // 高级条件：展开填写超长来源 Key 后手动折叠，保存时分组自动展开并定位到出错字段
+  // 长度上限直接落在输入框上：超长内容进不了输入框，不再等到保存才报超长
   await disclosure(dialog, 'advanced').locator('summary').click()
-  const ingestKey = dialog.getByRole('textbox', { name: '来源 Key 标识（已验证）', exact: true })
+  const ingestKey = dialog.getByRole('textbox', { name: '来源身份（已验证）', exact: true })
+  await expect(ingestKey).toHaveJSProperty('maxLength', 36)
   await ingestKey.fill('k'.repeat(37))
-  await disclosure(dialog, 'advanced').locator('summary').click()
-  await expect(disclosure(dialog, 'advanced')).toHaveJSProperty('open', false)
-  await save.click()
-  await expect(disclosure(dialog, 'advanced')).toHaveJSProperty('open', true)
-  await expect(ingestKey).toBeFocused()
-  await expect(ingestKey).toHaveAttribute('aria-invalid', 'true')
-  await expect(ingestKey).toHaveAccessibleDescription('来源 Key 标识不能超过 36 个字符')
+  await expect(ingestKey).toHaveValue('k'.repeat(36))
   await ingestKey.fill('key-fixture')
-  // 字段等值为结构化行编辑：添加空 field 行后折叠分组，保存时自动展开并定位到行输入，给出中文行号文案
+  // 字段精确匹配为结构化行编辑：添加空字段路径行后折叠分组，保存时分组自动展开并定位到出错输入，给出中文行号文案
   await disclosure(dialog, 'equals').locator('summary').click()
-  await dialog.getByRole('button', { name: '添加等值条件', exact: true }).click()
-  const fieldCell = dialog.getByRole('textbox', { name: '字段等值第 1 项 field', exact: true })
+  await dialog.getByRole('button', { name: '添加精确匹配条件', exact: true }).click()
+  const fieldCell = dialog.getByRole('textbox', { name: '字段精确匹配第 1 行的字段路径', exact: true })
   await disclosure(dialog, 'equals').locator('summary').click()
   await expect(disclosure(dialog, 'equals')).toHaveJSProperty('open', false)
   await save.click()
   await expect(disclosure(dialog, 'equals')).toHaveJSProperty('open', true)
   await expect(fieldCell).toBeFocused()
   await expect(fieldCell).toHaveAttribute('aria-invalid', 'true')
-  await expect(fieldCell).toHaveAccessibleDescription('字段等值第 1 项的 field 不能为空，value 须为字符串')
-  await dialog.getByRole('button', { name: '移除字段等值第 1 项', exact: true }).click()
-  // 样例事件 JSON 收纳为高级折叠：展开后非对象样例定位回样例框
-  await dialog.getByText('样例事件 JSON（高级）').click()
-  const sample = dialog.locator('details').filter({ hasText: '样例事件 JSON' }).locator('textarea')
+  await expect(fieldCell).toHaveAccessibleDescription('字段精确匹配第 1 行的字段路径不能为空')
+  await dialog.getByRole('button', { name: '移除字段精确匹配第 1 行', exact: true }).click()
+  // 样例事件收纳为折叠区：展开后非对象样例定位回样例框
+  await dialog.getByText('样例事件（选填，JSON）').click()
+  const sample = dialog.locator('details').filter({ hasText: '样例事件（' }).locator('textarea')
   await sample.fill('null')
-  await dialog.getByRole('button', { name: '试渲染模板（不创建任务）', exact: true }).click()
+  await dialog.getByRole('button', { name: '预览效果', exact: true }).click()
   await expect(sample).toBeFocused()
   await expect(sample).toHaveAccessibleDescription('样例事件 JSON 须为对象')
   expect(api.calls).toHaveLength(0)
@@ -1874,13 +1873,13 @@ test('规则路由：字段校验定位、中文 JSON 错误与草稿错误隔�
   await dialog.getByRole('button', { name: '新建规则', exact: true }).click()
   await expect(dialog.locator('[aria-invalid="true"]')).toHaveCount(0)
   await expect(name).toHaveValue('')
-  await dialog.getByRole('button', { name: '返回规则列表' }).click()
-  await dialog.getByRole('button', { name: '导入助手草稿（JSON）', exact: true }).click()
-  const imported = dialog.getByRole('textbox', { name: '助手规则草稿 JSON' })
+  await dialog.getByRole('button', { name: '返回路由规则' }).click()
+  await dialog.getByRole('button', { name: '导入规则草稿', exact: true }).click()
+  const imported = dialog.getByRole('textbox', { name: '规则草稿 JSON' })
   await imported.fill('{\n "name": }')
   await dialog.getByRole('button', { name: '导入并审阅' }).click()
   await expect(imported).toBeFocused()
-  await expect(imported).toHaveAccessibleDescription(/助手规则草稿 JSON 格式不正确：第 2 行第 \d+ 列/)
+  await expect(imported).toHaveAccessibleDescription(/规则草稿 JSON 格式不正确：第 2 行第 \d+ 列/)
   await dialog.getByRole('tab', { name: '事件流水' }).click()
   await guard.getByRole('button', { name: '放弃草稿' }).click()
   await expect(dialog.getByText(/JSON 格式不正确/)).toHaveCount(0)
@@ -1902,7 +1901,7 @@ test('规则路由：清空已有指派持久化为 null，预览区分已存版
   expect(api.rules[0].assignee).toBeNull()
   await dialog.getByRole('row').filter({ hasText: '已指派规则' }).getByRole('button', { name: '编辑', exact: true }).click()
   await expect(assignee).toHaveValue('')
-  const render = dialog.getByRole('button', { name: '试渲染模板（不创建任务）' })
+  const render = dialog.getByRole('button', { name: '预览效果' })
   await render.click()
   await expect(dialog.getByRole('heading', { name: '模板预览结果（已存规则 v4）' })).toBeFocused()
   expect(api.calls.at(-1)?.path).toBe('/rules/assigned/preview')
@@ -1911,12 +1910,12 @@ test('规则路由：清空已有指派持久化为 null，预览区分已存版
   await render.click()
   const preview = dialog.getByRole('region', { name: '模板预览结果' })
   await expect(preview).toContainText('模板预览结果（未保存草稿）')
-  // 试渲染边界说明：只检查任务内容与关联提取，不创建任务；顺序与权限留到实际执行时校验
-  await expect(preview).toContainText('仅检查任务内容与关联提取，不创建任务')
-  await expect(preview).toContainText('匹配顺序和目标权限在实际执行时校验')
+  // 预览边界说明只出现一次（「预览任务内容」标题下）：只检查任务内容与关联提取，不创建任务；顺序与权限留到实际执行时校验
+  await expect(dialog.getByText('仅检查任务内容与关联提取，不创建任务；匹配顺序和目标权限在实际执行时校验', { exact: true })).toHaveCount(1)
+  await expect(preview).not.toContainText('仅检查任务内容')
   expect(api.calls.at(-1)?.path).toBe('/rules/preview')
-  await dialog.getByText('样例事件 JSON（高级）').click()
-  await dialog.locator('details').filter({ hasText: '样例事件 JSON' }).locator('textarea').fill('{"title":"新的样例"}')
+  await dialog.getByText('样例事件（选填，JSON）').click()
+  await dialog.locator('details').filter({ hasText: '样例事件（' }).locator('textarea').fill('{"title":"新的样例"}')
   await expect(preview).toHaveCount(0)
   expect(api.calls.filter(call => call.path === '/rules' && call.method === 'POST')).toHaveLength(0)
 })
@@ -1939,7 +1938,7 @@ test('规则路由：保存期间继续输入保留新草稿，再保存更新�
     await save.click()
     await expect.poll(() => api.ruleCreates.length).toBe(1)
     await name.fill('请求期间的修改')
-    await expect(dialog.getByRole('button', { name: '试渲染模板（不创建任务）' })).toBeDisabled()
+    await expect(dialog.getByRole('button', { name: '预览效果' })).toBeDisabled()
   } finally { release() }
   await expect(save).toBeEnabled()
   await expect(name).toHaveValue('请求期间的修改')
@@ -1981,7 +1980,7 @@ test('规则路由：迟到预览不覆盖编辑状态，失败可重试且不�
   await dialog.getByRole('tab', { name: '路由规则', exact: true }).click()
   await dialog.getByRole('button', { name: '新建规则', exact: true }).click()
   await dialog.getByRole('textbox', { name: '规则名称', exact: true }).fill('预览草稿')
-  const render = dialog.getByRole('button', { name: '试渲染模板（不创建任务）' })
+  const render = dialog.getByRole('button', { name: '预览效果' })
   try {
     await render.click()
     await expect.poll(() => requested).toBe(true)
@@ -2047,16 +2046,19 @@ test('规则路由：来源枚举、未知历史值与清除筛选重置游标',
   await dialog.getByRole('button', { name: '下一页' }).click()
   const legacyRow = dialog.getByRole('row').filter({ hasText: '通知事件 19' })
   await expect(legacyRow).toContainText('legacy_source')
-  await expect(legacyRow).toContainText('未命中规则')
+  await expect(legacyRow).toContainText('助手研判')
   // 左侧下拉即筛选：选择「定时任务」立即请求且游标重置
   await dialog.getByRole('combobox', { name: '来源类型', exact: true }).click()
   await page.getByRole('option', { name: '定时任务', exact: true }).click()
   await expect.poll(() => api.eventQueries.at(-1)?.get('source')).toBe('schedule')
   expect(api.eventQueries.at(-1)?.has('cursor')).toBe(false)
   emptyFiltered = true
-  await dialog.getByRole('button', { name: '刷新流水' }).click()
+  await dialog.getByRole('button', { name: '刷新事件流水' }).click()
   await expect(dialog.getByText('没有符合条件的事件', { exact: true })).toBeVisible()
-  await dialog.getByRole('button', { name: '清除筛选' }).click()
+  // 空态里的「清除筛选」与顶部已应用条件列表末尾的按钮同名同动作：动作就在视线落点，不必回到顶部去找
+  const emptyState = dialog.getByRole('heading', { name: '没有符合条件的事件', exact: true }).locator('..')
+  await expect(emptyState.getByText('当前筛选条件下没有事件', { exact: true })).toBeVisible()
+  await emptyState.getByRole('button', { name: '清除筛选', exact: true }).click()
   await expect(dialog.getByRole('button', { name: '查看详情 通知事件 20', exact: true })).toBeVisible()
   await expect(dialog.getByRole('button', { name: '上一页' })).toBeDisabled()
   expect(api.eventQueries.at(-1)?.has('source')).toBe(false)
@@ -2084,7 +2086,7 @@ for (const viewport of [{ width: 1366, height: 768 }, { width: 390, height: 844 
         return element.getBoundingClientRect().height <= 64 && Math.max(...tops) - Math.min(...tops) <= 1
       })).toBe(true)
       const filters = dialog.getByRole('group', { name: '筛选事件流水' }).getByRole('combobox')
-      // 路由结果与命中规则收进「更多筛选」：首行只保留来源与处理状态
+      // 处理方与路由规则收进「更多筛选」：首行只保留来源与处理状态
       await expect(filters).toHaveText(['全部来源', '全部处理状态'])
       await expect.poll(() => filters.evaluateAll(elements => elements.every(element => {
         const value = element.querySelector('span')
@@ -2122,9 +2124,10 @@ for (const viewport of [{ width: 1366, height: 768 }, { width: 390, height: 844 
     await dialog.getByRole('textbox', { name: '规则名称', exact: true }).fill('可达性草稿')
     // 表单没有「保存后启用」开关：新建默认不启用，空条件也不再触发已启用规则的接管警告
     await expectRuleNotEnabledInForm(dialog)
-    await expect(dialog.getByText('空条件会匹配当前用户的全部路由事件；前序启用规则优先命中。', { exact: true })).toHaveCount(0)
+    // 空白的新建表单不显示全量匹配提示：加过条件又清空后才提示
+    await expect(dialog.getByText('这条规则没有匹配条件')).toHaveCount(0)
     const save = dialog.getByRole('button', { name: '保存规则', exact: true })
-    const render = dialog.getByRole('button', { name: '试渲染模板（不创建任务）' })
+    const render = dialog.getByRole('button', { name: '预览效果' })
     for (const button of [save, render]) {
       await expect.poll(() => button.evaluate(element => {
         const box = element.getBoundingClientRect()
@@ -2188,15 +2191,15 @@ test('AutoLoop 模拟：流水筛选游标、外部原文、可信链接与事�
   await dialog.getByRole('combobox', { name: '处理状态', exact: true }).click()
   await page.getByRole('option', { name: '写入结果未知', exact: true }).click()
   await expect.poll(() => api.eventQueries.at(-1)?.get('outcome')).toBe('unknown')
-  // 路由结果 / 流水规则收进「更多筛选」（默认折叠）：展开后下拉即时生效，文本项经「筛选流水」提交
-  const routeFilter = dialog.getByRole('combobox', { name: '路由结果', exact: true })
-  const ruleFilter = dialog.getByRole('combobox', { name: '流水规则', exact: true })
+  // 处理方 / 路由规则收进「更多筛选」（默认折叠）：展开后下拉即时生效，文本项经「筛选流水」提交
+  const routeFilter = dialog.getByRole('combobox', { name: '处理方', exact: true })
+  const ruleFilter = dialog.getByRole('combobox', { name: '路由规则', exact: true })
   await expect(routeFilter).toHaveCount(0)
   await expect(ruleFilter).toHaveCount(0)
   await dialog.getByRole('button', { name: /更多筛选/ }).click()
   await expect(advancedFilterForm(dialog)).toBeVisible()
   await routeFilter.click()
-  await page.getByRole('option', { name: '规则命中', exact: true }).click()
+  await page.getByRole('option', { name: '命中规则', exact: true }).click()
   await expect.poll(() => api.eventQueries.at(-1)?.get('route')).toBe('rule')
   await ruleFilter.click()
   await page.getByRole('option', { name: '规则甲', exact: true }).click()
@@ -2208,14 +2211,14 @@ test('AutoLoop 模拟：流水筛选游标、外部原文、可信链接与事�
   expect(params.has('cursor')).toBe(false)
   await dialog.getByRole('button', { name: '查看详情 通知事件 20', exact: true }).click()
   await expect(dialog.getByRole('heading', { name: '通知事件 20', exact: true })).toBeVisible()
-  await expect(dialog.getByRole('button', { name: '返回流水', exact: true })).toBeVisible()
+  await expect(dialog.getByRole('button', { name: '返回事件流水', exact: true })).toBeVisible()
   await expect(dialog.getByRole('button', { name: '按此事件建规则', exact: true })).toBeVisible()
   // 命中的规则与版本在详情结论里（列表仍挂载在 DOM 中，按详情区限定避免命中列表行）
   await expect(dialog.getByRole('region', { name: '事件详情', exact: true }).getByText('规则甲 v3')).toBeVisible()
   const steps = dialog.getByRole('region', { name: '动作步骤' })
   await expect(steps.getByText('已确认', { exact: true })).toBeVisible()
   await expect(steps.getByText('结果未知', { exact: true })).toBeVisible()
-  await expect(steps).toContainText('Multica 任务编号 ISS-42')
+  await expect(steps).toContainText('任务中心的任务编号 ISS-42')
   await expect(steps.getByText('评论待确认', { exact: true })).toBeVisible()
   // 详情原文折叠在「原始记录」内：展开后才渲染外部原始内容，脚本不执行
   await expect(dialog.getByRole('region', { name: '外部原始内容' })).toHaveCount(0)
@@ -2226,7 +2229,7 @@ test('AutoLoop 模拟：流水筛选游标、外部原文、可信链接与事�
   await expect(dialog.getByRole('region', { name: '处理记录' })).toContainText('notification.received')
   await expect(dialog.getByRole('link', { name: 'ISS-42' })).toHaveCount(0)
   // 分页保持筛选状态：翻页请求仍携带 ruleId 等条件
-  await dialog.getByRole('button', { name: '返回流水', exact: true }).click()
+  await dialog.getByRole('button', { name: '返回事件流水', exact: true }).click()
   await dialog.getByRole('button', { name: '下一页', exact: true }).click()
   await expect(dialog.getByRole('button', { name: '查看详情 通知事件 19', exact: true })).toBeVisible()
   expect(api.eventQueries.at(-1)?.get('cursor')).toBe('event-page-2')
@@ -2312,9 +2315,9 @@ test('规则路由四区：默认事件流水，标签精确有序且切换互�
   const eventPanel = dialog.getByRole('tabpanel', { name: '事件流水' })
   for (let visit = 0; visit < 2; visit++) {
     await dialog.getByRole('tab', { name: '助手研判', exact: true }).click()
-    await assistantPanel.getByRole('button', { name: '查看事件', exact: true }).click()
+    await assistantPanel.getByRole('button', { name: '查看详情', exact: true }).click()
     await expect(eventPanel.getByRole('heading', { name: '通知事件 19', exact: true })).toBeVisible()
-    await eventPanel.getByRole('button', { name: '返回流水', exact: true }).click()
+    await eventPanel.getByRole('button', { name: '返回事件流水', exact: true }).click()
     await expect(eventPanel.getByRole('region', { name: '事件详情', exact: true })).toBeHidden()
   }
 })
@@ -2331,14 +2334,14 @@ test('AutoLoop 模拟：统计下钻同窗口打开事件流水并保留筛选�
   const statsPanel = dialog.getByRole('tabpanel', { name: '事件统计' })
   await expect(statsPanel).toBeVisible()
   await expect(statsPanel.getByRole('heading', { name: '事件统计', exact: true })).toBeVisible()
-  await expect(statsPanel.getByRole('region', { name: '规则命中排行' }).getByRole('row').filter({ hasText: '规则甲' })).toBeVisible()
+  await expect(statsPanel.getByRole('region', { name: '命中规则排行' }).getByRole('row').filter({ hasText: '规则甲' })).toBeVisible()
   await expect.poll(() => api.statsDays.at(-1) ?? 0).toBe(7)
   // 时间窗切换：原生按钮「近 30 天」触发第二次请求（days 枚举仅 7/30），选中态切换
   await statsPanel.getByRole('button', { name: '近 30 天' }).click()
   await expect(statsPanel.getByRole('button', { name: '近 30 天' })).toHaveAttribute('aria-pressed', 'true')
   await expect.poll(() => api.statsDays.at(-1) ?? 0).toBe(30)
   expect(api.statsDays.every(days => days === 7 || days === 30)).toBe(true)
-  // 规则命中排行下钻：同窗口切到事件流水，原样携带统计响应里的 since / until 与 ruleId，不开新窗口
+  // 命中规则排行下钻：同窗口切到事件流水，原样携带统计响应里的 since / until 与 ruleId，不开新窗口
   const statsWindow = routingStatsFixture(30)
   await statsPanel.getByRole('button', { name: '查看 规则甲 的命中事件' }).click()
   await expect(dialog.getByRole('tab', { name: '事件流水', exact: true })).toHaveAttribute('aria-selected', 'true')
@@ -2346,13 +2349,13 @@ test('AutoLoop 模拟：统计下钻同窗口打开事件流水并保留筛选�
   // 时间窗必须是统计响应的精确值（ISO 串逐字符一致），不能重新按「近 30 天」估算
   expect(Object.fromEntries(api.eventQueries.at(-1)!)).toMatchObject({ ruleId: 'r-a', since: statsWindow.since, until: statsWindow.until })
   expect(popupOpened).toBe(false)
-  // 下钻筛选状态保存：翻页继续携带 ruleId 与同一时间窗；「更多筛选」内的流水规则下拉回显规则甲
+  // 下钻筛选状态保存：翻页继续携带 ruleId 与同一时间窗；「更多筛选」内的路由规则下拉回显规则甲
   await dialog.getByRole('button', { name: '下一页', exact: true }).click()
   await expect(dialog.getByRole('button', { name: '查看详情 通知事件 19', exact: true })).toBeVisible()
   expect(api.eventQueries.at(-1)?.get('cursor')).toBe('event-page-2')
   expect(Object.fromEntries(api.eventQueries.at(-1)!)).toMatchObject({ ruleId: 'r-a', since: statsWindow.since, until: statsWindow.until })
   await dialog.getByRole('button', { name: /更多筛选/ }).click()
-  const ruleFilter = advancedFilterForm(dialog).getByRole('combobox', { name: '流水规则', exact: true })
+  const ruleFilter = advancedFilterForm(dialog).getByRole('combobox', { name: '路由规则', exact: true })
   await expect(ruleFilter).toHaveText('规则甲')
   await ruleFilter.click()
   await expect(page.getByRole('option', { name: '规则甲', exact: true })).toBeVisible()
@@ -2375,8 +2378,8 @@ test('AutoLoop 模拟：按此事件建规则预填草稿默认停用，确认�
   await expect(dialog.getByRole('textbox', { name: '规则名称', exact: true })).toHaveValue('')
   // 来源系统属低频条件，收在默认折叠的分组内：展开后核对预填值
   await disclosure(dialog, 'advanced').locator('summary').click()
-  await expect(dialog.getByRole('textbox', { name: '来源系统（弱过滤）', exact: true })).toHaveValue('fixture-source')
-  await expect(dialog.getByText('样例事件 JSON（已从事件预填，请检查后再试渲染）')).toBeVisible()
+  await expect(dialog.getByRole('textbox', { name: '来源系统', exact: true })).toHaveValue('fixture-source')
+  await expect(dialog.getByText('样例事件（已从事件预填，请检查后再预览）')).toBeVisible()
   expect(api.ruleCreates).toHaveLength(0)
   // 显式保存：提交体保持 enabled=false
   await dialog.getByRole('textbox', { name: '规则名称', exact: true }).fill('按事件预填的规则')
@@ -2384,6 +2387,261 @@ test('AutoLoop 模拟：按此事件建规则预填草稿默认停用，确认�
   expect(api.ruleCreates).toHaveLength(1)
   expect(api.ruleCreates[0].enabled).toBe(false)
   expect(api.rules.some(rule => !rule.enabled)).toBe(true)
+})
+
+test('AutoLoop 模拟：规则空状态内联新建与导入入口，内容垂直居中且不与面板头按钮重名', async ({ page }, testInfo) => {
+  await seedAuth(page)
+  await mockApis(page)
+  await mockAutoLoop(page)
+  await page.goto('/#/super-assistant?ruleRouting=1&ruleRoutingTab=rules')
+  const dialog = page.getByRole('dialog', { name: '规则路由', exact: true })
+  const empty = dialog.locator('[data-rule-routing-empty]')
+  await expect(empty.getByRole('heading', { name: '还没有路由规则', exact: true })).toBeVisible()
+  await expect(empty.getByText('把固定来源的事件自动转成任务中心的任务或追加评论；还没有规则时，所有事件都会交给助手研判', { exact: true })).toBeVisible()
+  // 0 条规则时空态就是本分区的默认首屏：新建与导入入口放在视线落点
+  await expect(empty.getByRole('button', { name: '新建第一条规则', exact: true })).toBeVisible()
+  await expect(empty.getByRole('button', { name: '从草稿导入', exact: true })).toBeVisible()
+  // 与面板头按钮不同名：按可访问名称定位面板头的「新建规则」「导入规则草稿」不会产生歧义
+  await expect(dialog.getByRole('button', { name: '新建规则', exact: true })).toHaveCount(1)
+  await expect(dialog.getByRole('button', { name: '导入规则草稿', exact: true })).toHaveCount(1)
+  // 空态内容（图标到按钮）在内容区垂直居中，不再悬在顶部
+  expect(await empty.evaluate(element => {
+    const box = element.getBoundingClientRect()
+    const content = Array.from((element.firstElementChild as HTMLElement).children) as HTMLElement[]
+    const top = Math.min(...content.map(child => child.getBoundingClientRect().top))
+    const bottom = Math.max(...content.map(child => child.getBoundingClientRect().bottom))
+    return Math.abs((top + bottom) / 2 - (box.top + box.bottom) / 2)
+  })).toBeLessThan(2)
+  await page.screenshot({ path: testInfo.outputPath('rules-empty-state.png') })
+  await empty.getByRole('button', { name: '新建第一条规则', exact: true }).click()
+  await expect(dialog.getByRole('heading', { name: '新建规则', exact: true })).toBeVisible()
+  // 空白表单一打开不算修改：直接返回不弹放弃确认
+  await dialog.getByRole('button', { name: '返回路由规则', exact: true }).click()
+  await expect(empty.getByRole('heading', { name: '还没有路由规则', exact: true })).toBeVisible()
+  await expect(page.getByRole('dialog', { name: '放弃未保存的规则草稿？' })).toHaveCount(0)
+  await empty.getByRole('button', { name: '从草稿导入', exact: true }).click()
+  await expect(dialog.getByRole('textbox', { name: '规则草稿 JSON', exact: true })).toBeVisible()
+})
+
+test('AutoLoop 模拟：按事件预填的草稿未改动时不算修改，改动后返回才确认并说明会丢什么', async ({ page }) => {
+  await seedAuth(page)
+  await mockApis(page)
+  const api = await mockAutoLoop(page, { rules: [ruleFixture('r-a', '规则甲', 0)], traces: [traceFixture('event-new', 20)] })
+  await page.goto('/#/super-assistant?ruleRouting=1')
+  const dialog = page.getByRole('dialog', { name: '规则路由', exact: true })
+  const guard = page.getByRole('dialog', { name: '放弃未保存的规则草稿？' })
+  const rulesList = dialog.getByRole('row').filter({ hasText: '规则甲' })
+  const openPrefilled = async () => {
+    const eventPanel = dialog.getByRole('tabpanel', { name: '事件流水' })
+    await dialog.getByRole('tab', { name: '事件流水', exact: true }).click()
+    await expect(eventPanel).toBeVisible()
+    // 上一次返回后详情已收起时，从列表行重新打开
+    if (!await eventPanel.getByRole('region', { name: '事件详情', exact: true }).isVisible()) {
+      await dialog.getByRole('button', { name: '查看详情 通知事件 20', exact: true }).click()
+    }
+    await dialog.getByRole('button', { name: '按此事件建规则', exact: true }).click()
+    await expect(dialog.getByRole('heading', { name: '新建规则', exact: true })).toBeVisible()
+  }
+  // 预填值来自事件本身：一个字没改不构成修改，不显示「未保存草稿」，返回也不弹放弃确认
+  await openPrefilled()
+  await expect(dialog.getByText('未保存草稿', { exact: true })).toHaveCount(0)
+  await dialog.getByRole('button', { name: '返回路由规则', exact: true }).click()
+  await expect(rulesList).toBeVisible()
+  await expect(guard).toHaveCount(0)
+  // 手动改动后才需要确认，并说明会丢什么
+  await openPrefilled()
+  await dialog.getByRole('textbox', { name: '规则名称', exact: true }).fill('预填后手改的规则')
+  await expect(dialog.getByText('未保存草稿', { exact: true })).toBeVisible()
+  await dialog.getByRole('button', { name: '返回路由规则', exact: true }).click()
+  await expect(guard).toContainText('离开后将丢失本次填写的全部内容')
+  await guard.getByRole('button', { name: '放弃草稿', exact: true }).click()
+  await expect(rulesList).toBeVisible()
+  expect(api.ruleCreates).toHaveLength(0)
+})
+
+test('AutoLoop 模拟：研判列表结论先行——待你处理置顶并计数、依据折叠可展开补全、提示词版本收起', async ({ page }, testInfo) => {
+  await seedAuth(page)
+  await mockApis(page)
+  // 依据列限宽 38rem、收起只显示 3 行（约 129 个汉字），放不下才提供展开；
+  // 列表接口把研判依据截到 200 字并以「…」收尾，全文只在详情接口里
+  const longReason = '集成数据集修复已上线，线上验证「登记成功」还差一张可登记的源表；该表在两个来源中的登记口径不一致，直接创建任务可能重复建单，建议先由负责人确认以哪个来源为准，再决定是否转人工处理。'
+    + '核对记录：来源甲的登记时间为昨日下午，来源乙的登记时间为今日上午，两边的校验规则版本不同；事件原文里的运行编号与提交编号仅用于排障，已保留在原始事件中，不影响这次判断。'
+  const summary = '常规结果回报，无需人工介入，详见…'
+  const fullReason = '常规结果回报，无需人工介入，详见附带的核对记录，不需要再处理。'
+  await mockAutoLoop(page, {
+    tracePageSize: 10,
+    traces: [
+      traceFixture('a-ignored', 15, { route: 'assistant', outcome: 'ignored', rule: null, action: 'ignore', decisionItemId: null, issueRef: null, reason: '常规结果回报，无需人工介入。', routingPromptVersion: 0 }),
+      traceFixture('b-review', 16, { route: 'assistant', outcome: 'review', rule: null, action: 'create_decision', issueRef: null, reason: longReason, routingPromptVersion: 2 }),
+      traceFixture('c-pending', 17, { route: 'assistant', outcome: 'pending', rule: null, action: null, decisionItemId: null, issueRef: null, reason: null }),
+      traceFixture('d-anomaly', 18, { route: 'assistant', outcome: 'failed', rule: null, action: 'kernel_fallback', decisionItemId: 'd-anomaly', issueRef: null, reason: 'invalid_readonly_action' }),
+      traceFixture('e-truncated', 19, { route: 'assistant', outcome: 'ignored', rule: null, action: 'ignore', decisionItemId: null, issueRef: null, reason: summary }),
+    ],
+    traceDetails: { 'e-truncated': { reason: fullReason } },
+  })
+  await page.goto('/#/super-assistant?ruleRouting=1&ruleRoutingTab=assistant')
+  const dialog = page.getByRole('dialog', { name: '规则路由', exact: true })
+  const panel = dialog.getByRole('tabpanel', { name: '助手研判' })
+  const cards = panel.locator('ul > li')
+  await expect(cards).toHaveCount(5)
+  // 第一行是结论（与状态徽标同源的一句话），不是整段研判理由
+  const conclusion = (index: number) => cards.nth(index).locator('p').first()
+  await expect(conclusion(0)).toHaveText('需要人工处理，有待决定的事项。')
+  await expect(conclusion(1)).toHaveText('处理失败，可在详情中查看原因。')
+  await expect(conclusion(2)).toHaveText('事件已忽略，不再继续处理。')
+  await expect(conclusion(3)).toHaveText('未命中已启用的规则，等待助手研判。')
+  await expect(conclusion(4)).toHaveText('事件已忽略，不再继续处理。')
+  // 需要人处理的（待人工处理、研判异常）置顶并显示计数；其余保持服务端顺序
+  await expect(cards.nth(1).getByText('研判异常', { exact: true })).toBeVisible()
+  await expect(panel.getByText('待你处理 2', { exact: true })).toBeVisible()
+  // 徽标固定在最左一列：各卡徽标横向起点一致，不再随标题长度漂移
+  const badgeLefts = await cards.evaluateAll(items => items.map(item => (item.firstElementChild!.firstElementChild as HTMLElement).getBoundingClientRect().left))
+  expect(Math.max(...badgeLefts) - Math.min(...badgeLefts)).toBeLessThan(1)
+
+  const reviewCard = cards.nth(0)
+  // 来源标识；提示词版本不逐条显示，只在展开依据后出现
+  await expect(reviewCard.getByText('助手', { exact: true })).toBeVisible()
+  await expect(reviewCard.getByText('研判提示词：自定义提示词 v2', { exact: true })).toHaveCount(0)
+  // 两个操作入口同款按钮尺寸（sm），不再一个描边、一个无边框灰字
+  const decisionButton = reviewCard.getByRole('button', { name: '查看决策事项', exact: true })
+  const detailButton = reviewCard.getByRole('button', { name: '查看详情', exact: true })
+  await expect(decisionButton).toBeVisible()
+  await expect(detailButton).toBeVisible()
+  expect(Math.abs((await decisionButton.boundingBox())!.height - (await detailButton.boundingBox())!.height)).toBeLessThan(1)
+  // 依据限宽（不超过 38rem）并折叠 3 行：确实放不下才出现「展开依据」，展开后全文可见
+  const clippedReason = reviewCard.getByText(longReason, { exact: true })
+  await expect(clippedReason).toBeVisible()
+  await expect.poll(() => clippedReason.evaluate(element => element.scrollWidth <= element.clientWidth + 1)).toBe(true)
+  expect((await clippedReason.boundingBox())!.width).toBeLessThanOrEqual(38 * 16 + 1)
+  await expect.poll(() => clippedReason.evaluate(element => element.scrollHeight > element.clientHeight + 1)).toBe(true)
+  await reviewCard.getByRole('button', { name: '展开依据', exact: true }).click()
+  await expect(reviewCard.getByRole('button', { name: '收起依据', exact: true })).toHaveAttribute('aria-expanded', 'true')
+  await expect.poll(() => clippedReason.evaluate(element => element.scrollHeight <= element.clientHeight + 1)).toBe(true)
+  await expect(reviewCard.getByText('研判提示词：自定义提示词 v2', { exact: true })).toBeVisible()
+  await page.screenshot({ path: testInfo.outputPath('assistant-list.png') })
+  // 错误码转成用户能读懂的说明
+  await expect(cards.nth(1).getByText('助手提出了超出只读研判范围的操作，请人工核查。', { exact: true })).toBeVisible()
+  // 短依据与没有依据的卡片不出现展开按钮，也不再有「等待助手研判」之类的占位正文
+  await expect(cards.nth(2).getByText('常规结果回报，无需人工介入。', { exact: true })).toBeVisible()
+  await expect(cards.nth(2).getByRole('button', { name: '展开依据', exact: true })).toHaveCount(0)
+  await expect(cards.nth(3).getByText('等待助手研判。', { exact: true })).toHaveCount(0)
+  await expect(cards.nth(3).getByText('查看事件详情了解处理记录。', { exact: true })).toHaveCount(0)
+  await expect(cards.nth(3).getByRole('button', { name: '查看决策事项', exact: true })).toHaveCount(0)
+  // 摘要不足 3 行、但尾部被服务端截断：同样提供展开，全文向详情接口补全
+  const truncatedCard = cards.nth(4)
+  await expect(truncatedCard.getByText(summary, { exact: true })).toBeVisible()
+  await truncatedCard.getByRole('button', { name: '展开依据', exact: true }).click()
+  await expect(truncatedCard.getByText(fullReason, { exact: true })).toBeVisible()
+  await expect(truncatedCard.getByText(summary, { exact: true })).toHaveCount(0)
+  // 历史事件没有提示词版本信息：展开后也不渲染这一行
+  await expect(truncatedCard.getByText('研判提示词：')).toHaveCount(0)
+})
+
+test('AutoLoop 模拟：事件流水的处理方列为次要信息，处理状态下拉按五族分组，单页直接报总数', async ({ page }, testInfo) => {
+  await seedAuth(page)
+  await mockApis(page)
+  await mockAutoLoop(page, { tracePageSize: 10, traces: [
+    traceFixture('event-rule', 20),
+    traceFixture('event-assistant', 19, { route: 'assistant', outcome: 'ignored', rule: null, action: 'ignore', decisionItemId: null, issueRef: null, reason: '常规结果回报，无需人工介入。' }),
+  ] })
+  await page.goto('/#/super-assistant?ruleRouting=1')
+  const dialog = page.getByRole('dialog', { name: '规则路由', exact: true })
+  await expect(dialog.getByRole('columnheader', { name: '处理方', exact: true })).toBeVisible()
+  const hitRow = dialog.getByRole('row').filter({ hasText: '通知事件 20' })
+  await expect(hitRow).toContainText('规则甲')
+  await expect(hitRow).toContainText('命中规则 · v3')
+  // 处理方取值降为 12px，不再与行标题同为 14px 深色
+  // 行内（窄屏）与表格单元格各有一份同名标签，只断言当前视口可见的那个
+  const assistantCell = dialog.getByRole('row').filter({ hasText: '通知事件 19' }).getByText('助手研判', { exact: true }).filter({ visible: true })
+  await expect(assistantCell).toBeVisible()
+  await expect(assistantCell).toHaveCSS('font-size', '12px')
+  // 只有一页时「本页」没有信息量，直接报总数
+  await expect(dialog.getByLabel('事件分页')).toContainText('共 2 条')
+  await page.screenshot({ path: testInfo.outputPath('events-table.png') })
+  // 处理状态按「下一步谁来动」五族分组，不再 11 项平铺
+  await dialog.getByRole('combobox', { name: '处理状态', exact: true }).click()
+  await expect(page.getByRole('option', { name: '全部处理状态', exact: true })).toBeVisible()
+  await expect(page.getByRole('group', { name: '进行中' }).getByRole('option')).toHaveText(['处理中', '排队中', '执行中'])
+  await expect(page.getByRole('group', { name: '待你处理' }).getByRole('option')).toHaveText(['待人工处理', '写入结果未知'])
+  await expect(page.getByRole('group', { name: '已完成' }).getByRole('option')).toHaveText(['已同步到任务中心', '决定已记录', '已人工处理'])
+  await expect(page.getByRole('group', { name: '未执行' }).getByRole('option')).toHaveText(['已忽略', '已取消'])
+  await expect(page.getByRole('group', { name: '失败' }).getByRole('option')).toHaveText(['处理失败'])
+  await page.keyboard.press('Escape')
+})
+
+for (const theme of ['light', 'dark'] as const) {
+  test(`AutoLoop 模拟：${theme === 'dark' ? '深色' : '浅色'}主题下行悬停时「未执行」徽标保持衬底，不与行底色融没`, async ({ page }) => {
+    await seedAuth(page, 'admin', undefined, theme)
+    await mockApis(page)
+    await mockAutoLoop(page, { traces: [
+      traceFixture('event-skipped', 20, { route: 'assistant', outcome: 'ignored', rule: null, action: 'ignore', decisionItemId: null, issueRef: null, reason: '常规结果回报，无需人工介入。' }),
+    ] })
+    await page.goto('/#/super-assistant?ruleRouting=1')
+    const dialog = page.getByRole('dialog', { name: '规则路由', exact: true })
+    const row = dialog.getByRole('row').filter({ hasText: '通知事件 20' })
+    const badge = row.getByText('已忽略', { exact: true }).filter({ visible: true })
+    const colors = async () => ({
+      row: await row.evaluate(element => getComputedStyle(element).backgroundColor),
+      badge: await badge.evaluate(element => getComputedStyle(element).backgroundColor),
+    })
+    const atRest = await colors()
+    // 行 hover 后底色变化，徽标的衬底保持原样：不再与行底色同色而被「融没」
+    await row.hover()
+    await expect.poll(async () => (await colors()).row).not.toBe(atRest.row)
+    const hovered = await colors()
+    expect(hovered.badge).toBe(atRest.badge)
+    expect(hovered.badge).not.toBe(hovered.row)
+  })
+}
+
+test('AutoLoop 模拟：事件详情的来源编号有标签，事件 ID 可一键复制且剪贴板内容一致', async ({ page }) => {
+  await page.context().grantPermissions(['clipboard-read', 'clipboard-write'])
+  await seedAuth(page)
+  await mockApis(page)
+  await mockAutoLoop(page, { traces: [traceFixture('event-copy', 20, { source: { kind: 'notification', system: 'fixture-source', ref: 'notice-ref-77' } })] })
+  await page.goto('/#/super-assistant?ruleRouting=1&autoloopEvent=event-copy')
+  const dialog = page.getByRole('dialog', { name: '规则路由', exact: true })
+  const detail = dialog.getByRole('region', { name: '事件详情', exact: true })
+  // 「来源」下的编号是来源系统的引用编号而不是事件 ID：加标签区分
+  await expect(detail.getByText(/来源编号/)).toContainText('notice-ref-77')
+  await expect(detail.getByText('notice-ref-77', { exact: true })).toHaveClass(/select-all/)
+  // 「研判依据」名不副实（值是提示词版本）：改名，且路由结果统一叫处理方
+  await expect(detail.getByText('研判依据', { exact: true })).toHaveCount(0)
+  await expect(detail.getByText('处理方', { exact: true })).toBeVisible()
+  await detail.getByText('原始记录', { exact: true }).click()
+  const eventId = detail.getByText('event-copy', { exact: true })
+  await expect(eventId).toBeVisible()
+  await expect(eventId).toHaveClass(/select-all/)
+  await detail.getByRole('button', { name: '复制事件 ID', exact: true }).click()
+  // 验收作用在最终结果上：读回系统剪贴板，与事件 ID 逐字一致；提示也如实说「已复制」
+  await expect.poll(() => page.evaluate(() => navigator.clipboard.readText())).toBe('event-copy')
+  await expect(page.getByText('事件 ID 已复制', { exact: true })).toBeVisible()
+})
+
+test('AutoLoop 模拟：统计指标卡等高并带口径说明，统计范围一行精简、悬停可看完整值', async ({ page }, testInfo) => {
+  await seedAuth(page)
+  await mockApis(page)
+  await mockAutoLoop(page)
+  await page.goto('/#/super-assistant?ruleRouting=1&ruleRoutingTab=stats')
+  const dialog = page.getByRole('dialog', { name: '规则路由', exact: true })
+  const statsPanel = dialog.getByRole('tabpanel', { name: '事件统计' })
+  const card = (label: string) => statsPanel.getByRole('button', { name: new RegExp(`^${label}`) })
+  // 四张卡各有一行口径说明，与事件流水同一套叫法
+  await expect(card('收到事件')).toContainText('全部事件，含被忽略的')
+  await expect(card('命中规则')).toContainText('命中后失败也计入')
+  await expect(card('助手研判')).toContainText('无规则命中，已交助手')
+  await expect(card('等待路由')).toContainText('尚未完成路由判定')
+  // 口径说明在按钮内：四张卡等高，不再只有一张卡的可点区域被压矮
+  const heights = await statsPanel.locator('div.grid > button').evaluateAll(buttons => buttons.map(button => button.getBoundingClientRect().height))
+  expect(heights).toHaveLength(4)
+  expect(Math.max(...heights) - Math.min(...heights)).toBeLessThan(1)
+  // 统计范围：同年省略年份、时区只写一次；起止各是一个 <time>，完整值（到秒）放悬停提示
+  const range = statsPanel.getByText(/^统计范围：/)
+  await expect(range).toHaveText(/^统计范围：(\d{4}-)?\d{2}-\d{2} \d{2}:\d{2} ～ \d{2}-\d{2} \d{2}:\d{2}（UTC[+-]\d{2}:\d{2}）$/)
+  await expect(range.locator('time')).toHaveCount(2)
+  await expect(range).toHaveAttribute('title', /^统计范围：\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2}（UTC[+-]\d{2}:\d{2}） 至 \d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2}（UTC[+-]\d{2}:\d{2}）$/)
+  await expect(statsPanel.getByRole('region', { name: '命中规则排行', exact: true })).toBeVisible()
+  await page.screenshot({ path: testInfo.outputPath('routing-stats.png') })
 })
 
 test('规则路由：深链只认 ruleRouting=1，0 或仅有分区参数不打开弹窗', async ({ page }) => {
@@ -2423,7 +2681,7 @@ test('规则路由：分区与选中事件写入地址栏，刷新后停留原�
   await page.reload()
   await expect(dialog.getByRole('tab', { name: '助手研判', exact: true })).toHaveAttribute('aria-selected', 'true')
   await expect(dialog.getByRole('heading', { name: '研判提示词', exact: true })).toBeVisible()
-  await expect(dialog.getByText('平台默认', { exact: true })).toBeVisible()
+  await expect(dialog.getByText('内置提示词', { exact: true })).toBeVisible()
   // 事件详情：autoloopEvent 与分区同在地址栏；刷新后直接回到该事件详情，且仍在事件流水分区
   await dialog.getByRole('tab', { name: '事件流水', exact: true }).click()
   await expect(page).not.toHaveURL(/ruleRoutingTab/)
@@ -2434,7 +2692,7 @@ test('规则路由：分区与选中事件写入地址栏，刷新后停留原�
   await expect(dialog.getByRole('tab', { name: '事件流水', exact: true })).toHaveAttribute('aria-selected', 'true')
   await expect(dialog.getByRole('heading', { name: '通知事件 20', exact: true })).toBeVisible()
   // 返回列表清除事件参数；关闭弹窗清理全部深链参数
-  await dialog.getByRole('button', { name: '返回流水', exact: true }).click()
+  await dialog.getByRole('button', { name: '返回事件流水', exact: true }).click()
   await expect(page).not.toHaveURL(/autoloopEvent/)
   await expect(dialog.getByRole('button', { name: '查看详情 通知事件 20', exact: true })).toBeVisible()
   await page.keyboard.press('Escape')
@@ -2583,7 +2841,7 @@ test('规则路由：新建默认停用；列表启用全量匹配规则须确�
   await menu.getByRole('button', { name: '启用', exact: true }).click()
   await expect(confirm).toBeVisible()
   await expect(confirm).toContainText('空条件新规则')
-  await expect(confirm.getByText(/会处理前序规则未匹配的所有入站事件/)).toBeVisible()
+  await expect(confirm.getByText(/会处理前面规则未匹配的所有事件/)).toBeVisible()
   await expect(confirm.getByRole('button', { name: '取消', exact: true })).toBeFocused()
   expect(await receivesPointer(confirm.getByRole('button', { name: '取消', exact: true }))).toBe(true)
   await confirm.getByRole('button', { name: '取消', exact: true }).click()
@@ -2633,7 +2891,7 @@ test('规则路由：停用携带 expectedVersion 并可在弹窗内撤销；编
   await expect(ruleName).toBeFocused()
   const titleContains = dialog.getByRole('textbox', { name: '标题包含', exact: true })
   await titleContains.fill('')
-  await expect(dialog.getByText('这条规则没有匹配条件，会处理前序启用规则未匹配的所有入站事件。', { exact: true })).toBeVisible()
+  await expect(dialog.getByText('这条规则没有匹配条件，会处理前面规则未匹配的所有事件', { exact: true })).toBeVisible()
   const confirm = page.getByRole('dialog', { name: '启用全量匹配规则？', exact: true })
   const patches = api.rulePatches.length
   await dialog.getByRole('button', { name: '保存规则', exact: true }).click()
@@ -2675,7 +2933,7 @@ test('规则路由：保存与停用遇到版本冲突 412 不覆盖他人修改
   await expect(nameInput).toHaveValue('基于旧版本的修改')
   expect(api.rulePatches).toEqual([{ path: '/rules/r-a', body: expect.objectContaining({ name: '基于旧版本的修改', expectedVersion: 3 }) }])
   await expect(api.rules[0].name).toBe('他人修改后的规则')
-  await dialog.getByRole('button', { name: '返回规则列表' }).click()
+  await dialog.getByRole('button', { name: '返回路由规则' }).click()
   await page.getByRole('dialog', { name: '放弃未保存的规则草稿？' }).getByRole('button', { name: '放弃草稿', exact: true }).click()
   await expect(row('他人修改后的规则')).toBeVisible()
   // 列表操作同样受版本保护：列表持有的版本落后时停用被拒，提示并刷新，不出现「撤销」
@@ -2701,14 +2959,15 @@ test('助手研判：生效版本、试运行只读零写入、保存与恢复�
   await page.goto('/#/super-assistant?ruleRouting=1&ruleRoutingTab=assistant')
   const dialog = page.getByRole('dialog', { name: '规则路由', exact: true })
   await expect(dialog.getByRole('heading', { name: '研判提示词', exact: true })).toBeVisible()
-  await expect(dialog.getByText('平台默认', { exact: true })).toBeVisible()
-  await expect(dialog.getByText('平台默认提示词', { exact: true })).toBeVisible()
+  await expect(dialog.getByText('内置提示词', { exact: true })).toBeVisible()
+  // 提示词版本不再逐条显示在研判卡上：收进展开后的依据区，避免一排版本说明读起来像告警
+  await expect(dialog.getByText('研判提示词：内置提示词')).toHaveCount(0)
   await dialog.locator('[data-rule-routing-edit-policy]').click()
   await expect(dialog.getByRole('heading', { name: '编辑研判提示词', exact: true })).toBeVisible()
   const prompt = dialog.getByRole('textbox', { name: '我的研判要求', exact: true })
   const sample = dialog.getByRole('textbox', { name: '脱敏样例 JSON', exact: true })
   const run = dialog.getByRole('button', { name: '试运行', exact: true })
-  const submit = dialog.getByRole('button', { name: '保存并启用', exact: true })
+  const submit = dialog.getByRole('button', { name: '保存并生效', exact: true })
   await expect(prompt).toBeFocused()
   await expect(submit).toBeDisabled()
   await prompt.fill('常规结果回报建议忽略并说明依据。')
@@ -2741,23 +3000,23 @@ test('助手研判：生效版本、试运行只读零写入、保存与恢复�
   expect(api.calls.filter(call => call.path !== '/routing-policy/preview')).toHaveLength(0)
   expect(api.policy).toMatchObject({ version: 0, promptText: null })
   await expect(page.getByText('研判提示词已更新', { exact: true })).toHaveCount(0)
-  // 保存：带版本的条件更新，返回后生效版本显示为自定义 v1，焦点回到「编辑研判提示词」
+  // 保存：带版本的条件更新，返回后生效版本显示为自定义提示词 v1，焦点回到「编辑研判提示词」
   await submit.click()
   await expect(page.getByText('研判提示词已更新', { exact: true })).toBeVisible()
   expect(api.policyPatches).toEqual([{ expectedVersion: 0, promptText: '常规结果回报建议忽略并说明依据。' }])
   expect(api.policy).toMatchObject({ version: 1, promptText: '常规结果回报建议忽略并说明依据。' })
-  await expect(dialog.getByText('自定义 v1', { exact: true })).toBeVisible()
+  await expect(dialog.getByText('自定义提示词 v1', { exact: true })).toBeVisible()
   await expect(dialog.locator('[data-rule-routing-edit-policy]')).toBeFocused()
   // 恢复默认：说明影响范围，确认后以当前版本提交 promptText=null
   await dialog.locator('[data-rule-routing-edit-policy]').click()
   await dialog.getByRole('button', { name: '恢复默认', exact: true }).click()
-  const restore = page.getByRole('dialog', { name: '恢复平台默认提示词？', exact: true })
+  const restore = page.getByRole('dialog', { name: '恢复内置提示词？', exact: true })
   await expect(restore).toContainText('已开始的研判和历史记录不变')
   await restore.getByRole('button', { name: '恢复默认', exact: true }).click()
-  await expect(page.getByText('已恢复平台默认提示词', { exact: true })).toBeVisible()
+  await expect(page.getByText('已恢复内置提示词', { exact: true })).toBeVisible()
   expect(api.policyPatches.at(-1)).toEqual({ expectedVersion: 1, promptText: null })
   expect(api.policy).toMatchObject({ version: 2, promptText: null })
-  await expect(dialog.getByText('平台默认（v2）', { exact: true })).toBeVisible()
+  await expect(dialog.getByText('内置提示词（v2）', { exact: true })).toBeVisible()
   await expect(dialog.getByRole('button', { name: '恢复默认', exact: true })).toHaveCount(0)
   expect(api.policyPatches).toHaveLength(2)
 })
@@ -2773,17 +3032,17 @@ test('助手研判：保存冲突 412 保留草稿可继续编辑；写入失败
   await page.goto('/#/super-assistant?ruleRouting=1&ruleRoutingTab=assistant')
   const dialog = page.getByRole('dialog', { name: '规则路由', exact: true })
   const edit = dialog.locator('[data-rule-routing-edit-policy]')
-  // 读取失败：不把失败渲染成「平台默认」，编辑入口禁用，可重试
+  // 读取失败：不把失败渲染成「内置提示词」，编辑入口禁用，可重试
   await expect(dialog.getByRole('alert').filter({ hasText: '研判提示词加载失败' })).toBeVisible()
-  await expect(dialog.getByText('平台默认', { exact: true })).toHaveCount(0)
+  await expect(dialog.getByText('内置提示词', { exact: true })).toHaveCount(0)
   await expect(edit).toBeDisabled()
   failPolicyRead = false
   await dialog.getByRole('button', { name: '重试加载提示词' }).click()
   await expect(dialog.getByRole('alert')).toHaveCount(0)
-  await expect(dialog.getByText('平台默认', { exact: true })).toBeVisible()
+  await expect(dialog.getByText('内置提示词', { exact: true })).toBeVisible()
   await edit.click()
   const prompt = dialog.getByRole('textbox', { name: '我的研判要求', exact: true })
-  const submit = dialog.getByRole('button', { name: '保存并启用', exact: true })
+  const submit = dialog.getByRole('button', { name: '保存并生效', exact: true })
   const conflictAlert = dialog.getByRole('alert').filter({ hasText: /生效版本已变为/ })
   const draft = '关键信息缺失时，用具体问题提示核查。'
   await prompt.fill(draft)
@@ -2813,7 +3072,7 @@ test('助手研判：保存冲突 412 保留草稿可继续编辑；写入失败
   await prompt.fill('这份草稿将被放弃。')
   Object.assign(api.policy, { version: 3, promptText: '再次被他人更新的研判要求' })
   await submit.click()
-  await expect(conflictAlert).toContainText('自定义 v3')
+  await expect(conflictAlert).toContainText('自定义提示词 v3')
   await conflictAlert.getByRole('button', { name: '载入生效文本', exact: true }).click()
   await expect(conflictAlert).toHaveCount(0)
   await expect(prompt).toHaveValue('再次被他人更新的研判要求')
@@ -2872,15 +3131,15 @@ test('规则路由：已应用条件逐项移除，并与查询及统计窗口�
   await dialog.getByRole('combobox', { name: '来源类型', exact: true }).click()
   await page.getByRole('option', { name: '外部通知', exact: true }).click()
   await expect(applied).toContainText('来源类型：外部通知')
-  // 更多筛选：路由结果下拉即时生效，来源系统经「筛选流水」提交
+  // 更多筛选：处理方下拉即时生效，来源系统经「筛选流水」提交
   await dialog.getByRole('button', { name: /更多筛选/ }).click()
   const advanced = advancedFilterForm(dialog)
-  await advanced.getByRole('combobox', { name: '路由结果', exact: true }).click()
-  await page.getByRole('option', { name: '规则命中', exact: true }).click()
+  await advanced.getByRole('combobox', { name: '处理方', exact: true }).click()
+  await page.getByRole('option', { name: '命中规则', exact: true }).click()
   await advanced.getByRole('textbox', { name: '来源系统', exact: true }).fill('fixture-source')
   await advanced.getByRole('button', { name: '筛选流水', exact: true }).click()
   await querySettles({ source: 'notification', route: 'rule', sourceSystem: 'fixture-source', limit: '20' }, ['cursor'])
-  await expect(applied).toContainText('路由结果：规则命中')
+  await expect(applied).toContainText('处理方：命中规则')
   await expect(applied).toContainText('来源系统：fixture-source')
   // 「更多筛选」旁的数量 = 首行两个下拉之外已应用的条件数
   await expect(dialog.getByRole('button', { name: /更多筛选/ })).toContainText('· 2')
@@ -2889,7 +3148,7 @@ test('规则路由：已应用条件逐项移除，并与查询及统计窗口�
   await querySettles({ source: 'notification', route: 'rule', limit: '20' }, ['sourceSystem', 'cursor'])
   await expect(applied).not.toContainText('fixture-source')
   await expect(applied).toContainText('来源类型：外部通知')
-  await expect(applied).toContainText('路由结果：规则命中')
+  await expect(applied).toContainText('处理方：命中规则')
   await expect(dialog.getByRole('button', { name: /更多筛选/ })).toContainText('· 1')
   // 统计下钻带入原始时间窗与命中规则，均显示为可移除条件；时间窗原样进入查询
   const statsWindow = routingStatsFixture(7)
@@ -2897,11 +3156,11 @@ test('规则路由：已应用条件逐项移除，并与查询及统计窗口�
   await dialog.getByRole('button', { name: '查看 规则甲 的命中事件', exact: true }).click()
   await expect(dialog.getByRole('tab', { name: '事件流水', exact: true })).toHaveAttribute('aria-selected', 'true')
   await querySettles({ ruleId: 'r-a', since: statsWindow.since, until: statsWindow.until }, ['source', 'route', 'sourceSystem', 'cursor'])
-  await expect(applied).toContainText('流水规则：规则甲')
+  await expect(applied).toContainText('路由规则：规则甲')
   await expect(applied).toContainText('接收时间：')
   await expect(applied).not.toContainText('来源类型')
   // 移除命中规则：时间窗逐字符保持不变
-  await removeCondition(dialog, '流水规则').click()
+  await removeCondition(dialog, '路由规则').click()
   await querySettles({ since: statsWindow.since, until: statsWindow.until }, ['ruleId', 'cursor'])
   await expect(applied).not.toContainText('规则甲')
   // 移除时间窗：起止一起清除；条件清空后列表回到未筛选
@@ -2926,7 +3185,7 @@ for (const theme of ['light', 'dark'] as const) {
       const source = group.getByRole('combobox', { name: '来源类型', exact: true })
       const outcome = group.getByRole('combobox', { name: '处理状态', exact: true })
       const more = group.getByRole('button', { name: /更多筛选/ })
-      const refresh = group.getByRole('button', { name: '刷新流水', exact: true })
+      const refresh = group.getByRole('button', { name: '刷新事件流水', exact: true })
       const controls = [source, outcome, more, refresh]
       // 主题令牌生效：深色类名与主题一致，弹窗背景取自 var(--popover)
       expect(await page.evaluate(() => document.documentElement.classList.contains('dark'))).toBe(theme === 'dark')
@@ -2938,10 +3197,10 @@ for (const theme of ['light', 'dark'] as const) {
         probe.remove()
         return getComputedStyle(element).backgroundColor === expected
       })).toBe(true)
-      // 首行只保留来源 / 处理状态：路由结果与命中规则不在「筛选事件流水」组内，工具栏没有「新建规则」
+      // 首行只保留来源 / 处理状态：处理方与路由规则不在「筛选事件流水」组内，工具栏没有「新建规则」
       await expect(group.getByRole('combobox')).toHaveText(['全部来源', '全部处理状态'])
-      await expect(group.getByRole('combobox', { name: '路由结果', exact: true })).toHaveCount(0)
-      await expect(group.getByRole('combobox', { name: '流水规则', exact: true })).toHaveCount(0)
+      await expect(group.getByRole('combobox', { name: '处理方', exact: true })).toHaveCount(0)
+      await expect(group.getByRole('combobox', { name: '路由规则', exact: true })).toHaveCount(0)
       await expect(dialog.getByRole('tabpanel', { name: '事件流水' }).getByRole('button', { name: '新建规则', exact: true })).toHaveCount(0)
       if (desktop) {
         // ≥768：四个控件同一排（中心线对齐，容差 2px），筛选头高 48px（容差 4px）

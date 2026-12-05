@@ -256,13 +256,13 @@ test('AutoLoop 隔离栈：助手草稿审阅、无副作用预览、确认创�
     await expect(dialog).toBeVisible()
     // 默认停在事件流水区；规则草稿审阅在路由规则区
     await dialog.getByRole('tab', { name: '路由规则', exact: true }).click()
-    await dialog.getByRole('button', { name: '导入助手草稿（JSON）', exact: true }).click()
-    await dialog.getByLabel('助手规则草稿 JSON').fill(JSON.stringify(draft))
+    await dialog.getByRole('button', { name: '导入规则草稿', exact: true }).click()
+    await dialog.getByLabel('规则草稿 JSON').fill(JSON.stringify(draft))
     await dialog.getByRole('button', { name: '导入并审阅', exact: true }).click()
     await expect(dialog.getByLabel('规则名称', { exact: true })).toHaveValue(name)
-    await dialog.getByText('样例事件 JSON（高级）').click()
-    await dialog.locator('details').filter({ hasText: '样例事件 JSON' }).locator('textarea').fill(JSON.stringify({ title: '独立样例', body: '<img src=x onerror="alert(1)"> 原始内容' }))
-    await dialog.getByRole('button', { name: '试渲染模板（不创建任务）', exact: true }).click()
+    await dialog.getByText('样例事件（选填，JSON）').click()
+    await dialog.locator('details').filter({ hasText: '样例事件（' }).locator('textarea').fill(JSON.stringify({ title: '独立样例', body: '<img src=x onerror="alert(1)"> 原始内容' }))
+    await dialog.getByRole('button', { name: '预览效果', exact: true }).click()
     const preview = dialog.getByRole('region', { name: '模板预览结果' })
     await expect(preview).toContainText('[stack] 独立样例')
     await expect(preview.getByRole('region', { name: '外部原始内容' })).toContainText('<img src=x')
@@ -378,9 +378,9 @@ test('AutoLoop 隔离栈：真实通知 key 入站、重复幂等与事件深链
     await expect(dialog.getByRole('heading', { name: prefix, exact: true })).toBeVisible()
     // 详情打开时事件列表仍挂载（hidden），已确认行内也有同文案徽标：状态断言限定在详情「处理结论」区域
     await expect(dialog.getByRole('region', { name: '处理结论', exact: true })
-      .getByText('Multica 已确认', { exact: true })).toBeVisible()
-    await expect(dialog.getByRole('region', { name: '动作步骤' })).toContainText(`Multica 任务编号 ${trace.issueRef}`)
-    await expect(dialog.getByRole('button', { name: '返回流水', exact: true })).toBeVisible()
+      .getByText('已同步到任务中心', { exact: true })).toBeVisible()
+    await expect(dialog.getByRole('region', { name: '动作步骤' })).toContainText(`任务中心的任务编号 ${trace.issueRef}`)
+    await expect(dialog.getByRole('button', { name: '返回事件流水', exact: true })).toBeVisible()
     // 详情原文折叠在「原始记录」内：展开后外部原文按原文展示但脚本不执行
     await expect(dialog.getByRole('region', { name: '外部原始内容' })).toHaveCount(0)
     await dialog.getByText('原始记录', { exact: true }).click()
@@ -409,7 +409,7 @@ test('AutoLoop 隔离栈：真实日程执行到事件流水双向链接', async
   expect((trace ?? detail).scheduledRunId).toBe(fixture.scheduled!.runId)
   await page.goto(`/#/super-assistant?autoloopEvent=${eventId}`)
   const events = page.getByRole('dialog', { name: '规则路由', exact: true })
-  const scheduleLink = events.getByRole('link', { name: '查看日程执行', exact: true })
+  const scheduleLink = events.getByRole('link', { name: '查看定时任务执行', exact: true })
   await expect(scheduleLink).toHaveAttribute('href', `#/super-assistant?schedule=${fixture.scheduled!.taskId}&scheduleRun=${fixture.scheduled!.runId}`)
   await hit(scheduleLink)
   await scheduleLink.click()
@@ -419,7 +419,7 @@ test('AutoLoop 隔离栈：真实日程执行到事件流水双向链接', async
   await hit(eventLink)
   await eventLink.click()
   // 双向回环：无论 trace 还是审计视图，日程执行链接都在事件详情中可用
-  await expect(events.getByRole('link', { name: '查看日程执行', exact: true })).toBeVisible()
+  await expect(events.getByRole('link', { name: '查看定时任务执行', exact: true })).toBeVisible()
 })
 
 test('AutoLoop 隔离栈：永久决策详情、服务端未完成计数与深链刷新', async ({ page, request }) => {

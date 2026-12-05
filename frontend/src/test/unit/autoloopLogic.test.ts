@@ -13,7 +13,7 @@ function decision(overrides: Partial<DecisionItem> = {}): DecisionItem {
   return { id: 'd-1', source: 'watchdog', status: 'open', title: '恢复服务', question: '如何处置？', factsSummary: '服务中断', eventIds: ['e-1'], options: [{ id: 'restore', label: '恢复' }], freeTextAllowed: true, priority: 'high', contentVersion: 2, createdAt: '2026-11-01T00:00:00Z', updatedAt: '2026-11-02T00:00:00Z', writebackSteps: [], ...overrides }
 }
 
-describe('助手规则草稿：完整 schema 与精确围栏', () => {
+describe('规则草稿：完整 schema 与精确围栏', () => {
   it('完整草稿原样填表；验证身份与弱过滤字段分离', () => {
     assert.deepEqual(parseRuleDraft(JSON.stringify(draft)), draft)
     assert.deepEqual(parseRuleDraft(JSON.stringify({ ...draft, binding: null })), { ...draft, binding: null })

@@ -1,6 +1,7 @@
 import { useEffect, useId, useRef, useState } from 'react'
 import type { FormEvent, ReactNode } from 'react'
-import { ArrowDown, ArrowLeft, ArrowRight, ChevronDown, Plus, RefreshCw, X } from 'lucide-react'
+import { ArrowDown, ArrowLeft, ArrowRight, ChevronDown, Copy, Plus, RefreshCw, X } from 'lucide-react'
+import { toast } from 'sonner'
 import {
   autoloopApi, type AutoLoopEventDetail, type AutoLoopEventTrace, type AutoLoopOutcome,
   type AutoLoopPage, type AutoLoopRoute, type AutoLoopRule, type AutoLoopTraceDetail, type AutoLoopTraceFilters,
@@ -11,19 +12,21 @@ import { Badge } from '@/components/ui/Badge'
 import { Button } from '@/components/ui/Button'
 import { Input } from '@/components/ui/Input'
 import { EmptyState } from '@/components/ui/LoadingState'
-import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from '@/components/ui/select'
+import { Select, SelectContent, SelectGroup, SelectItem, SelectLabel, SelectTrigger, SelectValue } from '@/components/ui/select'
 import { Tooltip, TooltipContent, TooltipProvider, TooltipTrigger } from '@/components/ui/tooltip'
+import { writeTextToClipboard } from '@/utils/clipboard'
+import { cn } from '@/lib/utils'
 import { errorText } from './assistantPanelUtils'
 import { ActionSteps, IssueReference, UntrustedOriginal } from './AutoLoopDetails'
 import {
-  EVENT_ACTION_LABEL, EVENT_ERROR_LABEL, EVENT_OUTCOME, EVENT_OUTCOME_NOTE, EVENT_PENDING_ROUTE_NOTE, EVENT_ROUTE_LABEL,
-  EVENT_SOURCE_LABEL, advancedConditionCount, appliedConditions, conditionReset, formatEventTime, formatEventTimeFull,
-  promptProvenance, type AppliedConditionKey,
+  EVENT_ACTION_LABEL, EVENT_ERROR_LABEL, EVENT_OUTCOME, EVENT_OUTCOME_GROUPS_OPTIONS, EVENT_ROUTE_LABEL,
+  EVENT_SOURCE_LABEL, advancedConditionCount, appliedConditions, conditionReset, copyResultMessage, eventConclusion,
+  formatEventTime, formatEventTimeFull, outcomeBadgeClass, promptProvenance, type AppliedConditionKey,
 } from './autoloopDisplay'
+import { pageSummaryText } from './eventHistoryModel'
 
 export type TraceDrilldown = AutoLoopTraceFilters & { ruleName?: string }
 
-const OUTCOME_OPTIONS = Object.fromEntries(Object.entries(EVENT_OUTCOME).map(([key, { label }]) => [key, label]))
 const FILTER_ALL = '__all__'
 const PAGE_SIZES = [10, 20, 50] as const
 /** 「更多筛选」里按回车或「筛选流水」才生效的文本条件；下拉项即时生效。 */
@@ -48,6 +51,28 @@ function FilterSelect<T extends string>({ label, all, value, options, onChange, 
   )
 }
 
+/** 处理状态下拉：11 种状态按「下一步谁来动」五族分组，平铺难以纵览。 */
+function OutcomeFilterSelect({ value, onChange, className }: {
+  value?: AutoLoopOutcome
+  onChange: (value: AutoLoopOutcome | undefined) => void
+  className?: string
+}) {
+  return (
+    <Select value={value ?? FILTER_ALL} onValueChange={next => onChange(next === FILTER_ALL ? undefined : next as AutoLoopOutcome)}>
+      <SelectTrigger className={`min-w-0 shadow-none ${className ?? ''}`} aria-label="处理状态"><SelectValue /></SelectTrigger>
+      <SelectContent>
+        <SelectItem value={FILTER_ALL}>全部处理状态</SelectItem>
+        {EVENT_OUTCOME_GROUPS_OPTIONS.map(({ group, label, outcomes }) => (
+          <SelectGroup key={group}>
+            <SelectLabel>{label}</SelectLabel>
+            {outcomes.map(outcome => <SelectItem key={outcome} value={outcome}>{EVENT_OUTCOME[outcome].label}</SelectItem>)}
+          </SelectGroup>
+        ))}
+      </SelectContent>
+    </Select>
+  )
+}
+
 /** 「更多筛选」里的下拉项：触发器已有同名 aria-label，可见标签只负责与文本项视觉对齐。 */
 function AdvancedField({ label, children }: { label: string; children: ReactNode }) {
   return (
@@ -60,7 +85,8 @@ function AdvancedField({ label, children }: { label: string; children: ReactNode
 
 function OutcomeBadge({ outcome }: { outcome: AutoLoopOutcome }) {
   const { label, variant } = EVENT_OUTCOME[outcome]
-  return <Badge className="whitespace-nowrap" variant={variant}>{label}</Badge>
+  // 需要衬底的状态带面板底色：行 hover 的灰底与灰底徽标同色，胶囊会被「融没」。
+  return <Badge className={cn('whitespace-nowrap', outcomeBadgeClass(outcome))} variant={variant}>{label}</Badge>
 }
 
 /** 首次读取失败：标题、原因与重试同处一块，重试期间保留提示（不回落成骨架屏）。 */
@@ -96,7 +122,7 @@ function DetailField({ label, wide, children }: { label: string; wide?: boolean;
 function ScheduleLink({ taskId, runId }: { taskId: string; runId?: string | null }) {
   return (
     <a className="break-words text-brand-ink underline-offset-4 hover:underline focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring" href={`#/super-assistant?schedule=${encodeURIComponent(taskId)}${runId ? `&scheduleRun=${encodeURIComponent(runId)}` : ''}`}>
-      查看日程执行
+      查看定时任务执行
     </a>
   )
 }
@@ -106,8 +132,18 @@ function TraceDetail({ detail, onCreateRule, onOpenDecision }: {
   onCreateRule: (trace: AutoLoopTraceDetail) => void
   onOpenDecision: (id: string) => void
 }) {
-  // 结论先行：路由结果、处理状态、当前可用动作；过程记录在其后分段展开。
-  const note = detail.outcome === 'pending' ? EVENT_PENDING_ROUTE_NOTE[detail.route] : EVENT_OUTCOME_NOTE[detail.outcome]
+  // 结论先行：处理方、处理状态、当前可用动作；过程记录在其后分段展开。
+  const note = eventConclusion(detail)
+  // 没有版本信息的历史事件不渲染这一项：逐条「未记录」读起来像待修复的告警。
+  const promptNote = detail.route === 'assistant' && detail.outcome !== 'pending' ? promptProvenance(detail.routingPromptVersion) : ''
+  async function copyEventId() {
+    try {
+      const result = await writeTextToClipboard(detail.id)
+      toast.success(copyResultMessage(result, '事件 ID'))
+    } catch {
+      toast.error(copyResultMessage('failed', '事件 ID'))
+    }
+  }
   return (
     <div className="space-y-5">
       <div className="min-w-0 space-y-1">
@@ -118,10 +154,10 @@ function TraceDetail({ detail, onCreateRule, onOpenDecision }: {
       </div>
 
       <section aria-label="处理结论" className="space-y-3 rounded-xl border border-border p-4">
-        {/* 路由结果与处理状态始终并排：小屏上把可用操作留在首屏内。 */}
+        {/* 处理方与处理状态始终并排：小屏上把可用操作留在首屏内。 */}
         <dl className="grid grid-cols-2 gap-x-6 gap-y-3">
           <div>
-            <dt className="text-xs leading-5 text-muted-foreground">路由结果</dt>
+            <dt className="text-xs leading-5 text-muted-foreground">处理方</dt>
             <dd className="mt-0.5 break-words text-sm font-medium leading-6">
               {detail.rule
                 ? <>{detail.rule.name || '未命名规则'}{' '}{detail.rule.version != null && <span className="font-normal text-muted-foreground">v{detail.rule.version}</span>}</>
@@ -133,10 +169,10 @@ function TraceDetail({ detail, onCreateRule, onOpenDecision }: {
             <dd className="mt-0.5 leading-6"><OutcomeBadge outcome={detail.outcome} /></dd>
           </div>
           {/* 溯源只到版本号：研判提示词正文不在事件详情展示。 */}
-          {detail.route === 'assistant' && detail.outcome !== 'pending' && (
+          {promptNote && (
             <div className="col-span-2">
-              <dt className="text-xs leading-5 text-muted-foreground">研判依据</dt>
-              <dd className="mt-0.5 text-sm leading-6">{promptProvenance(detail.routingPromptVersion)}</dd>
+              <dt className="text-xs leading-5 text-muted-foreground">研判提示词</dt>
+              <dd className="mt-0.5 text-sm leading-6">{promptNote}</dd>
             </div>
           )}
         </dl>
@@ -158,7 +194,12 @@ function TraceDetail({ detail, onCreateRule, onOpenDecision }: {
         <dl className="grid gap-x-6 gap-y-3 sm:grid-cols-2">
           <DetailField label="来源">
             {EVENT_SOURCE_LABEL[detail.source.kind] ?? detail.source.kind} · {detail.source.system}
-            {detail.source.ref && <span className="block break-all font-mono text-xs leading-5 text-muted-foreground">{detail.source.ref}</span>}
+            {/* 来源系统的引用编号（如通知 ID）不是事件 ID：加标签区分，select-all 点一下即可整段选中。 */}
+            {detail.source.ref && (
+              <span className="block break-all text-xs leading-5 text-muted-foreground">
+                来源编号 <span className="font-mono select-all">{detail.source.ref}</span>
+              </span>
+            )}
           </DetailField>
           <DetailField label="接收时间"><time dateTime={detail.receivedAt}>{formatEventTimeFull(detail.receivedAt)}</time></DetailField>
           {detail.scheduledTaskId && <DetailField label="定时任务"><ScheduleLink taskId={detail.scheduledTaskId} runId={detail.scheduledRunId} /></DetailField>}
@@ -169,7 +210,7 @@ function TraceDetail({ detail, onCreateRule, onOpenDecision }: {
         <h4 className="text-sm font-semibold leading-5">处理结果</h4>
         <dl className="grid gap-x-6 gap-y-3 sm:grid-cols-2">
           <DetailField label="处理动作">{detail.action ? EVENT_ACTION_LABEL[detail.action] ?? detail.action : '尚未生成动作'}</DetailField>
-          {detail.issueRef && <DetailField label="关联 Multica 任务"><IssueReference issueRef={detail.issueRef} issueUrl={detail.issueUrl} /></DetailField>}
+          {detail.issueRef && <DetailField label="关联的任务中心任务"><IssueReference issueRef={detail.issueRef} issueUrl={detail.issueUrl} /></DetailField>}
           {detail.reason && detail.reason !== detail.error && (
             <DetailField label="处理说明" wide>
               <p className="whitespace-pre-wrap">{detail.reason === 'first_matching_rule' ? '按匹配顺序选中第一条满足条件的启用规则。' : EVENT_ERROR_LABEL[detail.reason] ?? detail.reason}</p>
@@ -184,7 +225,15 @@ function TraceDetail({ detail, onCreateRule, onOpenDecision }: {
           原始记录 <ChevronDown size={15} className="text-muted-foreground group-open:rotate-180" aria-hidden="true" />
         </summary>
         <div className="space-y-3 border-t border-border p-3">
-          <p className="break-all font-mono text-xs text-muted-foreground">事件 ID {detail.id}</p>
+          {/* 对账/报障要引用完整 ID：保留可直接选中的全文（不依赖剪贴板的手动路径），复制结果按实际路径如实提示。 */}
+          <div className="flex flex-wrap items-center gap-2">
+            <p className="min-w-0 break-all text-xs leading-5 text-muted-foreground">
+              事件 ID <span className="font-mono select-all">{detail.id}</span>
+            </p>
+            <Button type="button" size="icon-sm" variant="ghost" aria-label="复制事件 ID" title="复制事件 ID" data-rule-routing-copy-event-id onClick={copyEventId}>
+              <Copy size={14} aria-hidden="true" />
+            </Button>
+          </div>
           <UntrustedOriginal value={detail.untrustedOriginal} />
           {detail.auditEvents.length > 0 && <section className="space-y-2" aria-label="处理记录">
             <h4 className="text-xs font-medium">最近处理记录</h4>
@@ -216,9 +265,10 @@ function AuditEventDetail({ event, onOpenEvent, onOpenDecision }: {
       </div>
       <dl className="grid gap-x-6 gap-y-3 sm:grid-cols-2">
         <DetailField label="事件 ID / 序号">{event.id} / {event.seq}</DetailField>
-        <DetailField label="来源">{EVENT_SOURCE_LABEL[event.source.kind] ?? event.source.kind} · {event.source.system} · {event.source.ref}</DetailField>
+        {/* 审计回落视图同样给来源引用编号加标签，与事件详情的「来源编号」同一叫法。 */}
+        <DetailField label="来源">{EVENT_SOURCE_LABEL[event.source.kind] ?? event.source.kind} · {event.source.system} · 来源编号 <span className="font-mono select-all">{event.source.ref}</span></DetailField>
         <DetailField label="去重标识">{event.dedup.key}</DetailField>
-        {event.issueRef && <DetailField label="关联 Multica 任务"><IssueReference issueRef={event.issueRef} issueUrl={event.issueUrl} /></DetailField>}
+        {event.issueRef && <DetailField label="关联的任务中心任务"><IssueReference issueRef={event.issueRef} issueUrl={event.issueUrl} /></DetailField>}
       </dl>
       <div className="flex flex-wrap items-center gap-2">
         {event.causality.parentEventId && <Button size="sm" variant="outline" type="button" className="max-md:h-11" onClick={() => onOpenEvent(event.causality.parentEventId!)}>查看上游事件</Button>}
@@ -239,8 +289,8 @@ function initialFilters(scheduledTaskId?: string | null, scheduledRunId?: string
   return { scheduledTaskId: scheduledTaskId || undefined, scheduledRunId: scheduledRunId || undefined, ...filters }
 }
 
-/** 窄屏行内路由结果：命中时给规则名与版本。版本写成「（v3）」而非「v3」——
- *  详情里的路由结果是连续文本「规则甲 v3」，列表行（详情打开时仍留在 DOM 里）不得出现同一串文本。 */
+/** 窄屏行内处理方：命中时给规则名与版本。版本写成「（v3）」而非「v3」——
+ *  详情里的处理方是连续文本「规则甲 v3」，列表行（详情打开时仍留在 DOM 里）不得出现同一串文本。 */
 function routeName(item: AutoLoopEventTrace) {
   return item.rule ? `${item.rule.name || '未命名规则'}${item.rule.version != null ? `（v${item.rule.version}）` : ''}` : EVENT_ROUTE_LABEL[item.route]
 }
@@ -416,7 +466,7 @@ export default function AutoLoopEventHistory({ active, selectedId, onSelectEvent
               </div>
               <div className="min-w-0 md:w-36 md:flex-none">
                 {/* 「全部」项写明字段名：首行没有可见标签，占位文字同时说明这个下拉筛的是什么。 */}
-                <FilterSelect<AutoLoopOutcome> label="处理状态" all="全部处理状态" options={OUTCOME_OPTIONS as Record<AutoLoopOutcome, string>} value={applied.outcome} className="max-md:h-11" onChange={outcome => setCondition({ outcome })} />
+                <OutcomeFilterSelect value={applied.outcome} className="max-md:h-11" onChange={outcome => setCondition({ outcome })} />
               </div>
               <Button type="button" variant="outline" aria-expanded={advancedOpen} aria-controls={advancedOpen ? advancedId : undefined}
                 onClick={() => setAdvancedOpen(open => !open)}
@@ -429,11 +479,11 @@ export default function AutoLoopEventHistory({ active, selectedId, onSelectEvent
               </Button>
               <Tooltip>
                 <TooltipTrigger asChild>
-                  <Button size="icon" variant="ghost" type="button" aria-label="刷新流水" disabled={loading} className="ml-auto max-md:size-11" onClick={reload}>
+                  <Button size="icon" variant="ghost" type="button" aria-label="刷新事件流水" disabled={loading} className="ml-auto max-md:size-11" onClick={reload}>
                     <RefreshCw size={15} className={loading ? 'animate-spin' : undefined} aria-hidden="true" />
                   </Button>
                 </TooltipTrigger>
-                <TooltipContent align="end">刷新流水</TooltipContent>
+                <TooltipContent align="end">刷新事件流水</TooltipContent>
               </Tooltip>
             </div>
 
@@ -441,15 +491,15 @@ export default function AutoLoopEventHistory({ active, selectedId, onSelectEvent
               <form id={advancedId} aria-label="高级筛选" onSubmit={applyDraft}
                 className="border-t border-border px-4 py-3 sm:px-5">
                 <div className="grid grid-cols-1 items-end gap-x-4 gap-y-3 sm:grid-cols-2 lg:grid-cols-3">
-                  <AdvancedField label="路由结果">
-                    <FilterSelect<AutoLoopRoute> label="路由结果" all="全部路由" options={EVENT_ROUTE_LABEL} value={applied.route} className="max-md:h-11" onChange={route => setCondition({ route })} />
+                  <AdvancedField label="处理方">
+                    <FilterSelect<AutoLoopRoute> label="处理方" all="全部处理方" options={EVENT_ROUTE_LABEL} value={applied.route} className="max-md:h-11" onChange={route => setCondition({ route })} />
                   </AdvancedField>
-                  <AdvancedField label="流水规则">
-                    <FilterSelect label="流水规则" all="全部规则" options={ruleOptions} value={applied.ruleId} className="max-md:h-11" onChange={ruleId => setCondition({ ruleId })} />
+                  <AdvancedField label="路由规则">
+                    <FilterSelect label="路由规则" all="全部规则" options={ruleOptions} value={applied.ruleId} className="max-md:h-11" onChange={ruleId => setCondition({ ruleId })} />
                   </AdvancedField>
-                  <div className="min-w-0"><Input label="来源系统" value={filters.sourceSystem ?? ''} onChange={event => setFilters({ ...filters, sourceSystem: event.target.value })} className="max-md:h-11" /></div>
-                  <div className="min-w-0"><Input label="日程任务 ID" value={filters.scheduledTaskId ?? ''} onChange={event => setFilters({ ...filters, scheduledTaskId: event.target.value })} className="max-md:h-11" /></div>
-                  <div className="min-w-0"><Input label="日程执行 ID" value={filters.scheduledRunId ?? ''} onChange={event => setFilters({ ...filters, scheduledRunId: event.target.value })} className="max-md:h-11" /></div>
+                  <div className="min-w-0"><Input label="来源系统" placeholder="如 MBP-Zcode" value={filters.sourceSystem ?? ''} onChange={event => setFilters({ ...filters, sourceSystem: event.target.value })} className="max-md:h-11" /></div>
+                  <div className="min-w-0"><Input label="定时任务 ID" placeholder="粘贴定时任务的 ID" value={filters.scheduledTaskId ?? ''} onChange={event => setFilters({ ...filters, scheduledTaskId: event.target.value })} className="max-md:h-11" /></div>
+                  <div className="min-w-0"><Input label="定时任务执行 ID" placeholder="粘贴单次执行的 ID" value={filters.scheduledRunId ?? ''} onChange={event => setFilters({ ...filters, scheduledRunId: event.target.value })} className="max-md:h-11" /></div>
                   <div className="flex items-center">
                     {/* 有未应用的文本修改时用主按钮提示；无修改时提交等同按当前草稿重新筛选。 */}
                     <Button type="submit" size="sm" variant={draftDirty ? 'default' : 'outline'} className="max-md:h-11 max-md:px-3">筛选流水</Button>
@@ -498,7 +548,8 @@ export default function AutoLoopEventHistory({ active, selectedId, onSelectEvent
               <div className="p-4 sm:p-5"><LoadFailure title="事件流水加载失败" message={error} busy={loading} retryLabel="重试加载事件流水" onRetry={reload} /></div>
             ) : result && items.length === 0 ? (
               <EmptyState className="min-h-full justify-center py-10" title={conditions.length ? '没有符合条件的事件' : '暂无事件'}
-                description={conditions.length ? '逐个移除上方已应用条件，或清除筛选后再试。' : '只显示进入当前账号路由流程的事件。外部通知或定时任务发来的事件会出现在这里。'} />
+                description={conditions.length ? '当前筛选条件下没有事件' : '外部通知或定时任务发来的事件会出现在这里'}
+                action={conditions.length ? <Button type="button" size="sm" variant="outline" className="max-md:h-11" onClick={clear}>清除筛选</Button> : undefined} />
             ) : result ? (
               <>
                 {loading && <p role="status" className="sr-only">正在刷新事件流水…</p>}
@@ -507,7 +558,7 @@ export default function AutoLoopEventHistory({ active, selectedId, onSelectEvent
                   <thead className="sticky top-0 z-[1] bg-card text-xs text-muted-foreground">
                     <tr className="border-b border-border">
                       <th scope="col" className="px-3 py-2.5 font-medium leading-4 sm:pl-5">事件与来源</th>
-                      <th scope="col" className="hidden w-32 px-3 py-2.5 font-medium leading-4 md:table-cell">路由结果</th>
+                      <th scope="col" className="hidden w-28 px-3 py-2.5 font-medium leading-4 md:table-cell">处理方</th>
                       <th scope="col" className="hidden w-36 px-3 py-2.5 font-medium leading-4 md:table-cell">处理状态</th>
                       <th scope="col" aria-sort="descending" className="hidden w-44 px-3 py-2.5 font-medium leading-4 lg:table-cell"><span className="inline-flex items-center gap-1">接收时间 <ArrowDown size={12} aria-hidden="true" /></span></th>
                       <th scope="col" className="w-20 px-3 py-2.5 text-right font-medium leading-4 sm:w-24 sm:pr-5">操作</th>
@@ -516,8 +567,8 @@ export default function AutoLoopEventHistory({ active, selectedId, onSelectEvent
                   <tbody className="divide-y divide-border">
                     {items.map(item => (
                       <tr key={item.id} className="transition-colors hover:bg-muted">
-                        {/* 标题与来源合并；接收时间在 <lg 时并入来源行，路由结果与处理状态在 ≥md 各自成列。
-                            窄屏把「路由结果 + 处理状态」紧放在标题下、来源与时间之后：行高被压缩时（如 200% 缩放的矮视口）
+                        {/* 标题与来源合并；接收时间在 <lg 时并入来源行，处理方与处理状态在 ≥md 各自成列。
+                            窄屏把「处理方 + 处理状态」紧放在标题下、来源与时间之后：行高被压缩时（如 200% 缩放的矮视口）
                             最先被裁掉的是次要的来源信息，而不是结论。 */}
                         <td className="px-3 py-3 align-middle sm:pl-5">
                           <p className="line-clamp-2 break-words text-sm font-medium leading-5" title={item.title ?? undefined}>{item.title || '未命名事件'}</p>
@@ -532,9 +583,16 @@ export default function AutoLoopEventHistory({ active, selectedId, onSelectEvent
                             <time dateTime={item.receivedAt} className="shrink-0 whitespace-nowrap font-mono text-xs leading-[18px] text-muted-foreground lg:hidden">{formatEventTime(item.receivedAt)}</time>
                           </div>
                         </td>
+                        {/* 处理方是次要信息：全表多数行同为「未命中」类取值，降为 12px 次要色，把视觉权重还给标题列。 */}
                         <td className="hidden px-3 py-3 align-middle md:table-cell">
-                          <p className="truncate text-sm font-medium leading-5" title={item.rule?.name ?? undefined}>{item.rule ? item.rule.name || '未命名规则' : EVENT_ROUTE_LABEL[item.route]}</p>
-                          {item.rule?.version != null && <p className="mt-0.5 text-xs leading-[18px] text-muted-foreground">规则命中 · v{item.rule.version}</p>}
+                          {item.rule ? (
+                            <>
+                              <p className="truncate text-xs font-medium leading-6" title={item.rule?.name ?? undefined}>{item.rule.name || '未命名规则'}</p>
+                              {item.rule.version != null && <p className="mt-0.5 text-xs leading-[18px] text-muted-foreground">命中规则 · v{item.rule.version}</p>}
+                            </>
+                          ) : (
+                            <p className="text-xs leading-5 text-muted-foreground">{EVENT_ROUTE_LABEL[item.route]}</p>
+                          )}
                         </td>
                         <td className="hidden px-3 py-3 align-middle md:table-cell"><OutcomeBadge outcome={item.outcome} /></td>
                         <td className="hidden whitespace-nowrap px-3 py-3 align-middle font-mono text-xs text-muted-foreground lg:table-cell"><time dateTime={item.receivedAt}>{formatEventTime(item.receivedAt)}</time></td>
@@ -552,7 +610,7 @@ export default function AutoLoopEventHistory({ active, selectedId, onSelectEvent
           <div className="flex shrink-0 flex-wrap items-center justify-between gap-2 border-t border-border px-4 py-2 text-xs text-muted-foreground sm:px-5" aria-label="事件分页">
             <div className="flex items-center gap-2"><span>每页</span><PageSizeSelect ariaLabel="每页事件数" value={pageSize} sizes={PAGE_SIZES} disabled={loading} className="h-8 w-20 rounded-lg bg-card px-2 text-xs max-md:h-11" onChange={value => { setPageSize(value); setCursors([null]); tableScroll.current?.scrollTo({ top: 0 }) }} /></div>
             <div className="flex flex-wrap items-center gap-1 sm:gap-2">
-              <span className="mr-1 tabular-nums" aria-live="polite">第 {cursors.length} 页{!loading && !error ? ` · 本页 ${items.length} 条` : ''}</span>
+              <span className="mr-1 tabular-nums" aria-live="polite">{pageSummaryText({ page: cursors.length, itemCount: items.length, loading, error: Boolean(error), hasMore: Boolean(result?.hasMore && result.nextCursor) })}</span>
               <Button type="button" size="sm" variant="ghost" className="px-2 max-md:h-11" disabled={loading || cursors.length === 1} onClick={() => { setCursors(value => value.slice(0, -1)); tableScroll.current?.scrollTo({ top: 0 }) }}><ArrowLeft size={14} aria-hidden="true" />上一页</Button>
               <Button type="button" size="sm" variant="ghost" className="px-2 max-md:h-11" disabled={loading || Boolean(error) || !result?.hasMore || !result.nextCursor} onClick={() => { setCursors(value => [...value, result!.nextCursor]); tableScroll.current?.scrollTo({ top: 0 }) }}>下一页<ArrowRight size={14} aria-hidden="true" /></Button>
             </div>
@@ -561,7 +619,7 @@ export default function AutoLoopEventHistory({ active, selectedId, onSelectEvent
 
         {selectedId && <div className="flex min-h-0 flex-1 flex-col" aria-label="事件详情" role="region">
           <div className="flex min-h-12 shrink-0 items-center justify-between gap-2 border-b border-border px-4 py-2 sm:px-5">
-            <Button type="button" size="sm" variant="ghost" className="max-md:h-11" onClick={closeDetail}><ArrowLeft size={14} aria-hidden="true" />返回流水</Button>
+            <Button type="button" size="sm" variant="ghost" className="max-md:h-11" onClick={closeDetail}><ArrowLeft size={14} aria-hidden="true" />返回事件流水</Button>
             <h2 ref={detailHeader} tabIndex={-1} className="rounded text-sm font-semibold outline-none focus-visible:ring-2 focus-visible:ring-ring">事件详情</h2>
             <Tooltip>
               <TooltipTrigger asChild>

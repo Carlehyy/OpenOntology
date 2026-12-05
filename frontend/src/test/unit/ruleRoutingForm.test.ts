@@ -2,7 +2,8 @@ import assert from 'node:assert/strict'
 import { describe, it } from 'node:test'
 import { newRule } from '../../pages/super-assistant/components/autoloopLogic.ts'
 import {
-  DEFAULT_SAMPLE, MATCH_LABEL, activeMatchConditions, draftFromTrace, matchesAllEvents, parsePreviewSample, parseRuleJson, sampleFromTrace,
+  DEFAULT_SAMPLE, FIELD_MAX_LENGTH, MATCH_LABEL, activeMatchConditions, allEventsNotice, draftBaseline, draftFromTrace, draftSnapshot,
+  exitLossDescription, matchesAllEvents, parsePreviewSample, parseRuleJson, sampleFromTrace, saveStateNote,
   validateRuleForm, validateRuleFormRows,
 } from '../../pages/super-assistant/components/ruleRoutingForm.ts'
 
@@ -43,11 +44,20 @@ describe('规则表单：字段校验与 API 负载', () => {
     assert.equal(value.priority, 'medium')
     assert.deepEqual(value.match, { fieldEquals: [] })
   })
-  it('字段等值拒绝错误容器、未知键、非字符串值与超量项', () => {
+  it('FIELD_MAX_LENGTH 是校验与输入框 maxLength 共用的单一事实源：上限内通过、超一字触发', () => {
+    assert.equal(FIELD_MAX_LENGTH.sample, 20000)
+    assert.equal(validate({ name: '名'.repeat(FIELD_MAX_LENGTH.name) }).errors.name, undefined)
+    assert.match(validate({ name: '名'.repeat(FIELD_MAX_LENGTH.name + 1) }).errors.name!, new RegExp(`不能超过 ${FIELD_MAX_LENGTH.name} 个字符`))
+    const rows = [{ field: 'f'.repeat(FIELD_MAX_LENGTH.fieldEqualsField), value: 'v'.repeat(FIELD_MAX_LENGTH.fieldEqualsValue) }]
+    assert.equal(validateRuleFormRows({ ...newRule(), name: '字段路由' }, rows, '0', true).errors.fieldEquals, undefined)
+    const over = [{ field: 'f'.repeat(FIELD_MAX_LENGTH.fieldEqualsField + 1), value: 'v' }]
+    assert.match(validateRuleFormRows(newRule(), over, '0', true).errors.fieldEquals!, /字段精确匹配第 1 行的字段路径最多 255 个字符，等于值最多 16384 个字符/)
+  })
+  it('字段精确匹配拒绝错误容器、未知键、非字符串值与超量项', () => {
     for (const fields of ['{}', '[null]', '[{"field":"","value":"high"}]', '[{"field":"severity","value":1}]', '[{"field":"severity","value":"high","extra":1}]']) {
       assert.ok(validate({}, fields).errors.fieldEquals, fields)
     }
-    assert.match(validate({}, JSON.stringify(Array.from({ length: 51 }, () => ({ field: 'severity', value: 'high' })))).errors.fieldEquals!, /50/)
+    assert.match(validate({}, JSON.stringify(Array.from({ length: 51 }, () => ({ field: 'severity', value: 'high' })))).errors.fieldEquals!, /字段精确匹配最多填写 50 项/)
     assert.deepEqual(validate({}, '[{"field":"payload.severity","value":"high"}]').value?.match.fieldEquals, [{ field: 'payload.severity', value: 'high' }])
   })
 })
@@ -78,10 +88,14 @@ describe('匹配条件口径：生效条件与「匹配全部路由事件」', (
   it('条件名称覆盖全部匹配键，编辑器标签与列表摘要共用同一命名', () => {
     assert.deepEqual(Object.keys(MATCH_LABEL), ['sourceKind', 'ingestKeyId', 'sourceSystem', 'channel', 'titleContains', 'bodyContains', 'fieldEquals'])
     assert.ok(Object.values(MATCH_LABEL).every(label => label.trim().length > 0))
+    // 术语与编辑器字段标签同源：条件摘要与表单不出现两种叫法
+    assert.equal(MATCH_LABEL.ingestKeyId, '来源身份（已验证）')
+    assert.equal(MATCH_LABEL.sourceSystem, '来源系统')
+    assert.equal(MATCH_LABEL.fieldEquals, '字段精确匹配')
   })
 })
 
-describe('规则表单：结构化字段等值行', () => {
+describe('规则表单：结构化字段精确匹配行', () => {
   const rows = [{ field: 'payload.severity', value: 'high' }, { field: '标签', value: '路由' }]
   it('合法行输出与文本校验同界的负载，数组语义保留', () => {
     const result = validateRuleFormRows({ ...newRule(), name: '字段路由' }, rows, '3', true)
@@ -90,9 +104,10 @@ describe('规则表单：结构化字段等值行', () => {
     assert.equal(result.value?.assignee, null)
     assert.equal(result.errors.fieldEquals, undefined)
   })
-  it('空 field、超长 field/value 与超量项给出行文案，长度上限与文本版一致', () => {
-    assert.match(validateRuleFormRows(newRule(), [{ field: ' ', value: 'x' }], '0', true).errors.fieldEquals!, /field 不能为空/)
-    assert.match(validateRuleFormRows(newRule(), Array.from({ length: 51 }, () => ({ field: 'f', value: 'v' })), '0', true).errors.fieldEquals!, /50/)
+  it('空字段路径、非文本等于值、超长与超量项给出行文案，长度上限与文本版一致', () => {
+    assert.match(validateRuleFormRows(newRule(), [{ field: ' ', value: 'x' }], '0', true).errors.fieldEquals!, /字段精确匹配第 1 行的字段路径不能为空/)
+    assert.match(validateRuleFormRows(newRule(), [{ field: 'f', value: undefined as unknown as string }], '0', true).errors.fieldEquals!, /字段精确匹配第 1 行的等于值须为文本/)
+    assert.match(validateRuleFormRows(newRule(), Array.from({ length: 51 }, () => ({ field: 'f', value: 'v' })), '0', true).errors.fieldEquals!, /字段精确匹配最多填写 50 项/)
     assert.match(validateRuleFormRows(newRule(), [{ field: 'f'.repeat(256), value: 'v' }], '0', true).errors.fieldEquals!, /255/)
     assert.match(validateRuleFormRows(newRule(), [{ field: 'f', value: 'v'.repeat(16385) }], '0', true).errors.fieldEquals!, /16384/)
     assert.equal(validateRuleFormRows(newRule(), rows, '0', true).errors.fieldEquals, undefined)
@@ -100,6 +115,42 @@ describe('规则表单：结构化字段等值行', () => {
   it('位置与指派等其余字段边界仍由文本校验出口把关', () => {
     assert.match(validateRuleFormRows({ ...newRule(), name: 'x' }, rows, '-1', true).errors.position!, /非负整数/)
     assert.match(validateRuleFormRows({ ...newRule(), name: '' }, rows, '0', true).errors.name!, /请输入规则名称/)
+  })
+})
+
+describe('编辑器就近文案：保存状态与全量匹配提示', () => {
+  it('保存状态三情形：新建默认停用，已有规则按当前状态说明保存后的变化', () => {
+    assert.deepEqual(saveStateNote({ isNew: true, enabled: false }), { value: '保存后为停用状态', note: '可在规则列表中启用，启用后才参与匹配' })
+    assert.deepEqual(saveStateNote({ isNew: false, enabled: true }), { value: '已启用', note: '保存后保持启用' })
+    assert.deepEqual(saveStateNote({ isNew: false, enabled: false }), { value: '已停用', note: '保存后保持停用' })
+  })
+  it('全量匹配提示四分支：空白新建不提示，填过又清空才提示，启用时警示', () => {
+    assert.equal(allEventsNotice({ matchesAll: false, touched: true, isNew: true, enabled: false }), null)
+    // 空白新建表单不默认显示提示；该判定先于启用分支
+    assert.equal(allEventsNotice({ matchesAll: true, touched: false, isNew: true, enabled: false }), null)
+    assert.equal(allEventsNotice({ matchesAll: true, touched: false, isNew: true, enabled: true }), null)
+    assert.deepEqual(allEventsNotice({ matchesAll: true, touched: true, isNew: true, enabled: false }),
+      { variant: 'info', text: '这条规则没有匹配条件，启用后会处理前面规则未匹配的所有事件' })
+    assert.deepEqual(allEventsNotice({ matchesAll: true, touched: false, isNew: false, enabled: false }),
+      { variant: 'info', text: '这条规则没有匹配条件，启用后会处理前面规则未匹配的所有事件' })
+    assert.deepEqual(allEventsNotice({ matchesAll: true, touched: true, isNew: false, enabled: true }),
+      { variant: 'warning', text: '这条规则没有匹配条件，会处理前面规则未匹配的所有事件' })
+  })
+})
+
+describe('草稿基线与放弃确认文案', () => {
+  it('预填草稿以预填值为基线不算脏；导入草稿一律视为未保存', () => {
+    const draft = draftFromTrace({ title: '外部标题', source: { kind: 'notification', system: '监控中心' } }, 4)
+    assert.equal(draftBaseline('prefilled', draft, []), draftSnapshot(draft, []))
+    assert.equal(draftBaseline('imported', draft, []), '')
+    assert.equal(draftBaseline('rule', draft, []), draftSnapshot(draft, []))
+    assert.deepEqual(JSON.parse(draftSnapshot(draft, [])), { form: draft, fieldEquals: [] })
+  })
+  it('放弃确认按草稿来源说明会丢什么', () => {
+    assert.equal(exitLossDescription('policy'), '离开后将丢失本次对研判提示词的修改')
+    assert.equal(exitLossDescription('import'), '离开后将丢弃粘贴的规则草稿')
+    assert.equal(exitLossDescription('new'), '离开后将丢失本次填写的全部内容')
+    assert.equal(exitLossDescription('edit', '线上告警路由'), '离开后将丢失对「线上告警路由」的修改')
   })
 })
 
@@ -140,9 +191,9 @@ describe('事件预填：白名单草稿与样例', () => {
 })
 
 describe('规则 JSON：中文语法定位', () => {
-  it('字段等值与草稿的语法错误含行列且不泄漏引擎英文', () => {
+  it('字段精确匹配与草稿的语法错误含行列且不泄漏引擎英文', () => {
     assert.throws(() => parseRuleJson('{\n "title": }', '样例事件'), /^Error: 样例事件 JSON 格式不正确：第 2 行第 \d+ 列$/)
-    assert.match(validate({}, '[\n {"field": }]').errors.fieldEquals!, /字段等值 JSON 格式不正确：第 2 行第 \d+ 列/)
+    assert.match(validate({}, '[\n {"field": }]').errors.fieldEquals!, /字段精确匹配 JSON 格式不正确：第 2 行第 \d+ 列/)
   })
   it('样例只接受对象，合法对象保留原值', () => {
     assert.deepEqual(parsePreviewSample('{"title":"告警","count":2}'), { title: '告警', count: 2 })

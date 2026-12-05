@@ -1,9 +1,10 @@
-import { ArrowDown, ArrowUp, ChevronDown, CircleAlert, Loader2, Pause, Play, Plus, RefreshCw, Route, Trash2, type LucideIcon } from 'lucide-react'
+import { ArrowDown, ArrowUp, ChevronDown, CircleAlert, Loader2, Pause, Play, Plus, RefreshCw, Trash2, type LucideIcon } from 'lucide-react'
 import { useEffect, useId, useRef, useState, type ReactNode } from 'react'
 import type { AutoLoopRule, AutoLoopRuleMatch } from '@/api/autoloop'
 import { Alert } from '@/components/ui/Alert'
 import { Badge } from '@/components/ui/Badge'
 import { Button, type ButtonProps } from '@/components/ui/Button'
+import { EmptyState } from '@/components/ui/LoadingState'
 import { Popover, PopoverContent, PopoverTrigger } from '@/components/ui/popover'
 import { cn } from '@/lib/utils'
 import { activeMatchConditions, MATCH_LABEL, type MatchCondition } from './ruleRoutingForm'
@@ -22,7 +23,7 @@ function conditionText(condition: MatchCondition): string {
 
 /** 条件摘要：与编辑器字段命名一致；没有任何生效条件时说明为全量匹配。 */
 export function matchSummary(match: AutoLoopRuleMatch): string {
-  return activeMatchConditions(match).map(conditionText).join(' · ') || '全部路由事件（前序启用规则优先命中）'
+  return activeMatchConditions(match).map(conditionText).join(' · ') || '匹配所有事件（前面的启用规则优先命中）'
 }
 
 function MenuItem({ icon: Icon, danger, className, children, ...props }: ButtonProps & { icon: LucideIcon; danger?: boolean }) {
@@ -173,11 +174,11 @@ export default function RulesList({
       <header className="flex shrink-0 flex-wrap items-start justify-between gap-x-4 gap-y-2 border-b border-border px-4 py-3 sm:items-center sm:px-5">
         <div className="min-w-0">
           <h2 id={titleId} className="text-sm font-semibold leading-5">路由规则</h2>
-          <p className="text-xs leading-5 text-muted-foreground">已启用的规则按顺序匹配，首条命中生效；未命中的事件交由助手研判。</p>
+          <p className="text-xs leading-5 text-muted-foreground">规则从上到下依次匹配，命中即停止；未命中的事件交给助手研判</p>
         </div>
         <div role="group" aria-label="规则列表操作" className="flex flex-wrap items-center gap-2">
-          <Button size="sm" variant="outline" className={touchTarget} disabled={busy} onClick={onImport} data-rule-routing-import>导入助手草稿（JSON）</Button>
-          <Button size="sm" variant="ghost" className={touchTarget} disabled={busy || loading} onClick={onRefresh} data-rule-routing-refresh><RefreshCw size={14} className={loading ? 'animate-spin motion-reduce:animate-none' : undefined} aria-hidden="true" />刷新</Button>
+          <Button size="sm" variant="outline" className={touchTarget} disabled={busy} onClick={onImport} data-rule-routing-import>导入规则草稿</Button>
+          <Button size="sm" variant="ghost" className={touchTarget} disabled={busy || loading} onClick={onRefresh} data-rule-routing-refresh><RefreshCw size={14} className={loading ? 'animate-spin motion-reduce:animate-none' : undefined} aria-hidden="true" />刷新规则列表</Button>
           <Button size="sm" className={touchTarget} disabled={busy} onClick={onCreate} data-rule-routing-create><Plus size={14} aria-hidden="true" />新建规则</Button>
         </div>
       </header>
@@ -202,10 +203,18 @@ export default function RulesList({
         </div>
       )}
       {state === 'empty' && (
-        <div className="flex flex-col items-center gap-2 px-4 py-12 text-center" data-rule-routing-empty>
-          <span className="rounded-xl bg-muted p-2.5 text-muted-foreground"><Route size={18} aria-hidden="true" /></span>
-          <p className="text-sm font-medium">还没有路由规则</p>
-          <p className="max-w-sm text-xs leading-5 text-muted-foreground">为固定来源的事件配置处理方式；没有规则时，事件交由助手研判。</p>
+        <div className="flex min-h-0 flex-1 flex-col" data-rule-routing-empty>
+          {/* 空态就是本分区的默认首屏（线上 0 条规则）：主操作内联在空态里并垂直居中；
+              按钮文案与面板头按钮刻意不同名，避免按可访问名称定位时产生歧义。 */}
+          <EmptyState
+            className="flex-1 justify-center"
+            title="还没有路由规则"
+            description="把固定来源的事件自动转成任务中心的任务或追加评论；还没有规则时，所有事件都会交给助手研判"
+            action={<div className="flex flex-wrap items-center justify-center gap-2">
+              <Button size="sm" className={touchTarget} onClick={onCreate} data-rule-routing-empty-create><Plus size={14} aria-hidden="true" />新建第一条规则</Button>
+              <Button size="sm" variant="ghost" className={touchTarget} onClick={onImport} data-rule-routing-empty-import>从草稿导入</Button>
+            </div>}
+          />
         </div>
       )}
 

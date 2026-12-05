@@ -57,7 +57,7 @@ function onlyKeys(value: Record<string, unknown>, keys: string[], label: string)
 
 /** 严格验证完整 schema；不接受围栏、额外字段或任何部分填表。 */
 export function parseRuleDraft(text: string): AutoLoopRuleCreate {
-  const value = record(parseRuleJson(text, '助手规则草稿'), '草稿')
+  const value = record(parseRuleJson(text, '规则草稿'), '草稿')
   onlyKeys(value, ['name', 'enabled', 'position', 'match', 'titleTemplate', 'descriptionTemplate', 'priority', 'assignee', 'binding'], '草稿')
   if (typeof value.name !== 'string' || !value.name.trim()
     || typeof value.titleTemplate !== 'string' || typeof value.descriptionTemplate !== 'string'

@@ -9,7 +9,7 @@ import type { GuardRoutingNavigation, RuleRoutingLocation, RuleRoutingTab as Tab
 import { DialogShell } from './AssistantConfiguration'
 import { errorText } from './assistantPanelUtils'
 import { newRule, parseRuleDraft } from './autoloopLogic'
-import { DEFAULT_SAMPLE, draftFromTrace, matchesAllEvents, parsePreviewSample, sampleFromTrace, validateRuleFormRows, type RuleFieldEqualsRow, type RuleFormErrors, type RuleFormField } from './ruleRoutingForm'
+import { DEFAULT_SAMPLE, draftBaseline, draftFromTrace, draftSnapshot, exitLossDescription, matchesAllEvents, parsePreviewSample, sampleFromTrace, validateRuleFormRows, type RuleFieldEqualsRow, type RuleFormErrors, type RuleFormField } from './ruleRoutingForm'
 import { textAreaClass } from './AutoLoopDetails'
 import AutoLoopEventHistory, { type TraceDrilldown } from './AutoLoopEventHistory'
 import AutoLoopAssistantRouting from './AutoLoopAssistantRouting'
@@ -95,7 +95,7 @@ export default function RuleRoutingDialog({ initialDraft, location, navigationGu
   const confirmationFocus = useRef<RulesFocusTarget | null>(null)
   const mutationInFlight = useRef(false)
   const position = String(form.position)
-  const snapshot = JSON.stringify({ form, fieldEquals })
+  const snapshot = draftSnapshot(form, fieldEquals)
   const currentDraft = useRef(snapshot)
   useLayoutEffect(() => { currentDraft.current = snapshot }, [snapshot])
   const dirty = !!editing && baseline !== snapshot
@@ -250,13 +250,13 @@ export default function RuleRoutingDialog({ initialDraft, location, navigationGu
   function createFromTrace(trace?: Parameters<typeof draftFromTrace>[0]) {
     guarded(() => {
       if (trace) {
-        start(undefined, draftFromTrace(trace, nextPosition()))
+        start(undefined, draftFromTrace(trace, nextPosition()), true)
         setSample(sampleFromTrace(trace)); setSampleFromEvent(true); setSampleOpen(true)
       } else start()
       goTo('rules')
     })
   }
-  function start(rule?: AutoLoopRule, imported?: AutoLoopRuleCreate) {
+  function start(rule?: AutoLoopRule, imported?: AutoLoopRuleCreate, prefilled = false) {
     const value = rule ? {
       name: rule.name, enabled: rule.enabled, position: rule.position, match: rule.match,
       titleTemplate: rule.titleTemplate, descriptionTemplate: rule.descriptionTemplate,
@@ -264,7 +264,9 @@ export default function RuleRoutingDialog({ initialDraft, location, navigationGu
     } : imported ? { ...imported, enabled: false, position: nextPosition() } : newRule(nextPosition())
     const rows = value.match.fieldEquals ?? []
     setForm(value); setFieldEquals(rows); setSample(DEFAULT_SAMPLE)
-    setBaseline(imported ? '' : JSON.stringify({ form: value, fieldEquals: rows }))
+    // 基线口径：编辑已有规则与「按此事件建规则」预填都以预填值为基线，未改动不算脏；
+    // 导入的草稿一律视为未保存；全新空白表单同样以初始值为基线，避免一打开就弹「放弃草稿」。
+    setBaseline(draftBaseline(rule || !imported ? 'rule' : prefilled ? 'prefilled' : 'imported', value, rows))
     setEditing(rule ?? 'new'); setShowImport(false); setDraftText(''); setImportError(''); setHighlightedId(null)
     setSampleFromEvent(false); setSampleOpen(false)
     clearFormFeedback()
@@ -428,7 +430,7 @@ export default function RuleRoutingDialog({ initialDraft, location, navigationGu
   return <>
     <DialogShell
       title="规则路由"
-      description="管理当前账号的入站事件、路由规则与助手研判。"
+      description="查看事件流水，配置路由规则与助手研判，回顾处理统计"
       size="xwide"
       icon={<Route size={18} />}
       onClose={() => guarded(onClose)}
@@ -476,8 +478,8 @@ export default function RuleRoutingDialog({ initialDraft, location, navigationGu
             onBack={() => guarded(() => {}, () => setRulesFocus({ ruleId: editing === 'new' ? undefined : editing.id }))}
             onFieldChange={change} onFieldEqualsChange={changeFieldEquals} onSampleChange={changeSample} onSave={save} onPreview={() => void renderPreview()}
           /> : showImport ? <div className="min-h-0 flex-1 space-y-4 overflow-y-auto p-4 sm:p-5">
-            <Alert>导入 JSON 后可修改或试渲染。新规则保存为停用，不会自动参与匹配。</Alert>
-            <div className="min-w-0 space-y-1.5 text-sm font-medium"><label htmlFor={`${id}-import`}>助手规则草稿 JSON</label><textarea id={`${id}-import`} data-rule-routing-import-text aria-invalid={!!importError} aria-describedby={importError ? `${id}-import-error` : undefined} value={draftText} onChange={event => { setDraftText(event.target.value); setImportError('') }} className={textAreaClass} rows={10} /></div>
+            <Alert>导入后可先修改或预览效果；新规则保存后为停用状态，需手动启用</Alert>
+            <div className="min-w-0 space-y-1.5 text-sm font-medium"><label htmlFor={`${id}-import`}>规则草稿 JSON</label><textarea id={`${id}-import`} data-rule-routing-import-text aria-invalid={!!importError} aria-describedby={importError ? `${id}-import-error` : undefined} value={draftText} onChange={event => { setDraftText(event.target.value); setImportError('') }} className={textAreaClass} rows={10} /></div>
             {importError && <Alert id={`${id}-import-error`} variant="danger" role="alert">{importError}</Alert>}
             <div className="flex flex-wrap gap-2"><Button onClick={() => { try { start(undefined, parseRuleDraft(draftText)) } catch (err) { setImportError(errorText(err, '草稿校验失败')); document.getElementById(`${id}-import`)?.focus() } }} data-rule-routing-import-confirm>导入并审阅</Button><Button variant="ghost" onClick={() => guarded(() => {}, () => rulesPanel.current?.querySelector<HTMLButtonElement>('[data-rule-routing-import]')?.focus())} data-rule-routing-import-cancel>取消</Button></div>
           </div> : <>
@@ -512,10 +514,13 @@ export default function RuleRoutingDialog({ initialDraft, location, navigationGu
     </DialogShell>
     <ConfirmDialog layer="nested" open={!!deleting} onClose={cancelDelete} onCloseAutoFocus={restoreConfirmationFocus} onConfirm={() => deleting && void mutate(deleting)} loading={mutating} title="删除规则？" description={`删除「${deleting?.name ?? ''}」后，仅后续事件停止匹配，在途事件保留原版本。`} confirmText="删除" variant="danger" />
     <ConfirmDialog layer="nested" open={!!activation} onClose={cancelActivation} onCloseAutoFocus={restoreConfirmationFocus} onConfirm={() => activation?.run()} loading={saving || mutating} title="启用全量匹配规则？" variant="warning" confirmText="确认启用" description={activation && <div className="space-y-2 break-words">
-      <p>「{activation.rule.name}」会处理前序规则未匹配的所有入站事件。</p>
-      <p>{activateIndex >= 0 ? `匹配顺序：第 ${activateIndex + 1} 位。` : `顺序值：${activation.rule.position}。`}{activation.value.binding ? '找到并验证关联的 Multica 任务后追加评论，否则可能创建任务。' : '命中后按规则向 Multica 写入任务或评论。'}</p>
+      <p>「{activation.rule.name}」会处理前面规则未匹配的所有事件。</p>
+      <p>{activateIndex >= 0 ? `匹配顺序：第 ${activateIndex + 1} 位。` : `顺序值：${activation.rule.position}。`}{activation.value.binding ? '找到并验证关联的任务中心的任务后追加评论，否则可能创建任务。' : '命中后按规则向任务中心写入任务或评论。'}</p>
       {shadowed && <p>前面已有启用的全量规则。请先核对顺序。</p>}
     </div>} />
-    <ConfirmDialog layer="nested" open={!!exit} onClose={cancelExit} onConfirm={confirmExit} onCloseAutoFocus={restoreExitFocus} title={policyDirty ? '放弃未保存的研判提示词？' : '放弃未保存的规则草稿？'} description="表单中的修改尚未保存。" confirmText="放弃草稿" cancelText="继续编辑" variant="warning" loading={exit?.restoring} />
+    <ConfirmDialog layer="nested" open={!!exit} onClose={cancelExit} onConfirm={confirmExit} onCloseAutoFocus={restoreExitFocus} title={policyDirty ? '放弃未保存的研判提示词？' : '放弃未保存的规则草稿？'}
+      // 确认弹窗打开期间 editing / showImport 等状态尚未被清空（discard 在确认后才执行），可直接在渲染处判定会丢什么。
+      description={policyDirty ? exitLossDescription('policy') : showImport ? exitLossDescription('import') : editing && editing !== 'new' ? exitLossDescription('edit', editing.name) : exitLossDescription('new')}
+      confirmText="放弃草稿" cancelText="继续编辑" variant="warning" loading={exit?.restoring} />
   </>
 }

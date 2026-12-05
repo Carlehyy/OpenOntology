@@ -18,9 +18,19 @@ export type MatchCondition =
 
 /** 匹配条件名称：编辑器字段标签与列表条件摘要共用同一命名。 */
 export const MATCH_LABEL = {
-  sourceKind: '来源类型', ingestKeyId: '来源 Key 标识（已验证）', sourceSystem: '来源系统（弱过滤）',
-  channel: '渠道', titleContains: '标题包含', bodyContains: '正文包含', fieldEquals: '字段等值',
+  sourceKind: '来源类型', ingestKeyId: '来源身份（已验证）', sourceSystem: '来源系统',
+  channel: '渠道', titleContains: '标题包含', bodyContains: '正文包含', fieldEquals: '字段精确匹配',
 } as const satisfies Record<MatchCondition['key'], string>
+
+/**
+ * 字段长度上限的单一事实源：校验文案与输入框 maxLength 共用一份常量，
+ * 避免「输入框能一直输入、保存时才报超长」的口径分叉。
+ */
+export const FIELD_MAX_LENGTH = {
+  name: 255, sourceKind: 40, ingestKeyId: 36, sourceSystem: 255, channel: 255,
+  titleContains: 16384, bodyContains: 16384, titleTemplate: 16384, descriptionTemplate: 16384,
+  assignee: 255, pattern: 256, targetIssue: 255, fieldEqualsField: 255, fieldEqualsValue: 16384, sample: 20000,
+} as const
 
 function textConditions(keys: readonly MatchKey[], match: AutoLoopRuleMatch, active: (value: string) => boolean): MatchCondition[] {
   const conditions: MatchCondition[] = []
@@ -42,7 +52,7 @@ export function matchesAllEvents(match: AutoLoopRuleMatch): boolean {
   return activeMatchConditions(match).length === 0
 }
 
-/** 试渲染样例的空白起点：编辑器初始值与兜底路径共用，保证口径一致。 */
+/** 预览样例的空白起点：编辑器初始值与兜底路径共用，保证口径一致。 */
 export const DEFAULT_SAMPLE = '{"title":"示例标题","body":"示例正文"}'
 
 /** 事件预填的白名单视图：与 AutoLoopTraceDetail 结构兼容，但不引入其完整契约。 */
@@ -74,37 +84,37 @@ export function validateRuleForm(form: AutoLoopRuleCreate, fieldEquals: string, 
     if (text != null && length(text) > max) errors[field] = `${label}不能超过 ${max} 个字符`
   }
   if (!form.name.trim()) errors.name = '请输入规则名称'
-  else limit('name', form.name, 255, '规则名称')
+  else limit('name', form.name, FIELD_MAX_LENGTH.name, '规则名称')
   if (!position.trim() || !Number.isSafeInteger(Number(position)) || Number(position) < 0) errors.position = '匹配顺序须为非负整数'
-  for (const [key, label, max] of [
-    ['sourceKind', '来源类型', 40], ['ingestKeyId', '来源 Key 标识', 36], ['sourceSystem', '来源系统', 255],
-    ['channel', '渠道', 255], ['titleContains', '标题包含条件', 16384], ['bodyContains', '正文包含条件', 16384],
-  ] as const) limit(key, form.match[key], max, label)
+  for (const [key, label] of [
+    ['sourceKind', '来源类型'], ['ingestKeyId', '来源身份'], ['sourceSystem', '来源系统'],
+    ['channel', '渠道'], ['titleContains', '标题包含条件'], ['bodyContains', '正文包含条件'],
+  ] as const) limit(key, form.match[key], FIELD_MAX_LENGTH[key], label)
   let fields: unknown
   try {
-    fields = parseRuleJson(fieldEquals, '字段等值')
-    if (!Array.isArray(fields)) errors.fieldEquals = '字段等值 JSON 须为数组，例如 [{"field":"severity","value":"high"}]'
-    else if (fields.length > 50) errors.fieldEquals = '字段等值最多填写 50 项'
+    fields = parseRuleJson(fieldEquals, '字段精确匹配')
+    if (!Array.isArray(fields)) errors.fieldEquals = '字段精确匹配 JSON 须为数组，例如 [{"field":"severity","value":"high"}]'
+    else if (fields.length > 50) errors.fieldEquals = '字段精确匹配最多填写 50 项'
     else {
       for (const [index, entry] of fields.entries()) {
-        const label = `字段等值第 ${index + 1} 项`
+        const label = `字段精确匹配第 ${index + 1} 行`
         if (!entry || typeof entry !== 'object' || Array.isArray(entry)
           || Object.keys(entry).some(key => key !== 'field' && key !== 'value')
           || typeof entry.field !== 'string' || !entry.field.trim() || typeof entry.value !== 'string') {
-          errors.fieldEquals = `${label}须为对象，只包含非空字符串 field 和字符串 value`; break
+          errors.fieldEquals = `${label}须为对象，只包含非空字符串的字段路径和字符串的等于值`; break
         }
-        if (length(entry.field) > 255 || length(entry.value) > 16384) {
-          errors.fieldEquals = `${label}的 field 最多 255 个字符，value 最多 16384 个字符`; break
+        if (length(entry.field) > FIELD_MAX_LENGTH.fieldEqualsField || length(entry.value) > FIELD_MAX_LENGTH.fieldEqualsValue) {
+          errors.fieldEquals = `${label}的字段路径最多 ${FIELD_MAX_LENGTH.fieldEqualsField} 个字符，等于值最多 ${FIELD_MAX_LENGTH.fieldEqualsValue} 个字符`; break
         }
       }
     }
   } catch (error) { errors.fieldEquals = (error as Error).message }
   if (!form.titleTemplate.length) errors.titleTemplate = '请输入标题模板'
-  else limit('titleTemplate', form.titleTemplate, 16384, '标题模板')
-  limit('descriptionTemplate', form.descriptionTemplate, 16384, '描述模板')
-  limit('assignee', form.assignee, 255, '指派对象')
-  limit('pattern', form.binding?.pattern, 256, '关联提取模式')
-  limit('targetIssue', form.binding?.targetIssue, 255, '关联目标 Issue')
+  else limit('titleTemplate', form.titleTemplate, FIELD_MAX_LENGTH.titleTemplate, '标题模板')
+  limit('descriptionTemplate', form.descriptionTemplate, FIELD_MAX_LENGTH.descriptionTemplate, '描述模板')
+  limit('assignee', form.assignee, FIELD_MAX_LENGTH.assignee, '指派对象')
+  limit('pattern', form.binding?.pattern, FIELD_MAX_LENGTH.pattern, '关联提取模式')
+  limit('targetIssue', form.binding?.targetIssue, FIELD_MAX_LENGTH.targetIssue, '目标任务编号')
   if (Object.keys(errors).length) return { errors }
   return { errors, value: {
     ...form, name: form.name.trim(), position: Number(position), match: { ...form.match, fieldEquals: fields as AutoLoopRuleCreate['match']['fieldEquals'] },
@@ -113,20 +123,62 @@ export function validateRuleForm(form: AutoLoopRuleCreate, fieldEquals: string, 
   } }
 }
 
-/** 结构化字段等值行版本：行校验给出行输入文案，其余字段边界复用文本校验（负载仍为数组）。 */
+/** 结构化字段精确匹配行版本：行校验给出行输入文案，其余字段边界复用文本校验（负载仍为数组）。 */
 export function validateRuleFormRows(form: AutoLoopRuleCreate, rows: readonly RuleFieldEqualsRow[], position: string, editing: boolean): { errors: RuleFormErrors; value?: AutoLoopRuleCreate } {
-  if (rows.length > 50) return { errors: { fieldEquals: '字段等值最多填写 50 项' } }
+  if (rows.length > 50) return { errors: { fieldEquals: '字段精确匹配最多填写 50 项' } }
   for (const [index, row] of rows.entries()) {
-    const label = `字段等值第 ${index + 1} 项`
-    if (!row || typeof row.field !== 'string' || !row.field.trim() || typeof row.value !== 'string') {
-      return { errors: { fieldEquals: `${label}的 field 不能为空，value 须为字符串` } }
+    const label = `字段精确匹配第 ${index + 1} 行`
+    if (!row || typeof row.field !== 'string' || !row.field.trim()) {
+      return { errors: { fieldEquals: `${label}的字段路径不能为空` } }
     }
-    if (Array.from(row.field).length > 255 || Array.from(row.value).length > 16384) {
-      return { errors: { fieldEquals: `${label}的 field 最多 255 个字符，value 最多 16384 个字符` } }
+    if (typeof row.value !== 'string') {
+      return { errors: { fieldEquals: `${label}的等于值须为文本` } }
+    }
+    if (Array.from(row.field).length > FIELD_MAX_LENGTH.fieldEqualsField || Array.from(row.value).length > FIELD_MAX_LENGTH.fieldEqualsValue) {
+      return { errors: { fieldEquals: `${label}的字段路径最多 ${FIELD_MAX_LENGTH.fieldEqualsField} 个字符，等于值最多 ${FIELD_MAX_LENGTH.fieldEqualsValue} 个字符` } }
     }
   }
   // 行已全部合法，序列化为规范文本后走同一校验出口（该路径不会再产生 fieldEquals 错误）。
   return validateRuleForm({ ...form, match: { ...form.match, fieldEquals: [...rows] } }, JSON.stringify(rows), position, editing)
+}
+
+/** 保存状态两行文案：「保存后停用」这一预期差前置到表单，值与说明分开渲染。 */
+export function saveStateNote({ isNew, enabled }: { isNew: boolean; enabled: boolean }): { value: string; note: string } {
+  if (isNew) return { value: '保存后为停用状态', note: '可在规则列表中启用，启用后才参与匹配' }
+  return enabled ? { value: '已启用', note: '保存后保持启用' } : { value: '已停用', note: '保存后保持停用' }
+}
+
+/**
+ * 全量匹配提示：空白的新建表单不提示，「填过条件又清空」才提示；
+ * 启用中的规则真的会吃掉所有未匹配事件，用警示变体。
+ */
+export function allEventsNotice({ matchesAll, touched, isNew, enabled }: { matchesAll: boolean; touched: boolean; isNew: boolean; enabled: boolean }): { variant: 'info' | 'warning'; text: string } | null {
+  if (!matchesAll) return null
+  if (isNew && !touched) return null
+  return enabled
+    ? { variant: 'warning', text: '这条规则没有匹配条件，会处理前面规则未匹配的所有事件' }
+    : { variant: 'info', text: '这条规则没有匹配条件，启用后会处理前面规则未匹配的所有事件' }
+}
+
+/** 草稿序列化：脏判定与基线共用同一份字符串，避免两处各拼一份导致永远不相等。 */
+export function draftSnapshot(form: AutoLoopRuleCreate, rows: readonly RuleFieldEqualsRow[]): string {
+  return JSON.stringify({ form, fieldEquals: [...rows] })
+}
+
+/**
+ * 草稿基线：导入的草稿一律视为未保存（沿用既有行为，用户须审阅后显式保存）；
+ * 「按此事件建规则」的预填草稿以预填值为基线，未改动时不构成修改。
+ */
+export function draftBaseline(source: 'rule' | 'imported' | 'prefilled', form: AutoLoopRuleCreate, rows: readonly RuleFieldEqualsRow[]): string {
+  return source === 'imported' ? '' : draftSnapshot(form, rows)
+}
+
+/** 放弃确认弹窗的描述：说清会丢什么，不同来源的草稿丢的东西不同。 */
+export function exitLossDescription(kind: 'policy' | 'import' | 'new' | 'edit', ruleName?: string): string {
+  if (kind === 'policy') return '离开后将丢失本次对研判提示词的修改'
+  if (kind === 'import') return '离开后将丢弃粘贴的规则草稿'
+  if (kind === 'edit') return `离开后将丢失对「${ruleName}」的修改`
+  return '离开后将丢失本次填写的全部内容'
 }
 
 export function parsePreviewSample(text: string): Record<string, unknown> {

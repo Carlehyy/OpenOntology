@@ -4,7 +4,7 @@ import { Alert } from '@/components/ui/Alert'
 import { Button } from '@/components/ui/Button'
 import { Tooltip, TooltipContent, TooltipProvider, TooltipTrigger } from '@/components/ui/tooltip'
 import type { TraceDrilldown } from './AutoLoopEventHistory'
-import { EVENT_OUTCOME, formatEventTimeFull } from './autoloopDisplay'
+import { EVENT_OUTCOME, EVENT_ROUTE_LABEL, formatStatsWindow } from './autoloopDisplay'
 
 const PERIODS = [7, 30] as const
 const STATUS_ORDER: AutoLoopOutcome[] = ['confirmed', 'recorded', 'review', 'failed', 'unknown', 'pending', 'queued', 'sending', 'ignored', 'handled', 'cancelled']
@@ -23,12 +23,14 @@ export default function AutoLoopRoutingStats({ summary, loading, error, days, on
   const view = summary && summary.days === days ? {
     summary,
     period: { since: summary.since, until: summary.until },
+    // 标签与事件流水同源（EVENT_ROUTE_LABEL）：同一个路由结果在两个分区不换名字。
     metrics: [
-      { label: '收到事件', count: summary.received, filters: {} },
-      { label: '规则命中', count: summary.matched, filters: { route: 'rule' }, note: '命中后失败也计入命中' },
-      { label: '未命中规则', count: summary.unmatched, filters: { route: 'assistant' } },
-      { label: '等待匹配', count: summary.pendingRoute, filters: { route: 'pending' } },
-    ] satisfies { label: string; count: number; filters: TraceDrilldown; note?: string }[],
+      { label: '收到事件', count: summary.received, filters: {}, note: '全部事件，含被忽略的' },
+      { label: EVENT_ROUTE_LABEL.rule, count: summary.matched, filters: { route: 'rule' }, note: '命中后失败也计入' },
+      { label: EVENT_ROUTE_LABEL.assistant, count: summary.unmatched, filters: { route: 'assistant' }, note: '无规则命中，已交助手' },
+      { label: EVENT_ROUTE_LABEL.pending, count: summary.pendingRoute, filters: { route: 'pending' }, note: '尚未完成路由判定' },
+    ] satisfies { label: string; count: number; filters: TraceDrilldown; note: string }[],
+    range: formatStatsWindow(summary.since, summary.until),
     statuses: STATUS_ORDER.filter(outcome => (summary.outcomes[outcome] ?? 0) > 0),
   } : null
 
@@ -41,7 +43,7 @@ export default function AutoLoopRoutingStats({ summary, loading, error, days, on
         <div className="grid shrink-0 grid-cols-[minmax(0,1fr)_auto] items-center gap-x-3 gap-y-1 border-b border-border px-4 py-2 sm:px-5 md:h-12 md:py-0">
           <div className="contents md:block">
             <h2 className="min-w-0 text-sm font-semibold leading-5">事件统计</h2>
-            <p className="col-span-2 order-3 text-xs leading-[18px] text-muted-foreground md:order-none md:col-span-1">按事件接收时间统计，每条入站事件计一次。</p>
+            <p className="col-span-2 order-3 text-xs leading-[18px] text-muted-foreground md:order-none md:col-span-1">按事件接收时间统计，每个事件计一次</p>
           </div>
           <div className="flex items-center gap-2">
             <div role="group" aria-label="统计时间范围" className="flex items-center gap-1 rounded-lg border border-border p-1">
@@ -76,28 +78,32 @@ export default function AutoLoopRoutingStats({ summary, loading, error, days, on
           ) : (
             <div className="space-y-5">
               {loading && <p role="status" className="sr-only">正在刷新事件统计…</p>}
-              <div className="grid grid-cols-2 gap-2 lg:grid-cols-4">
-                {view.metrics.map(metric => {
-                  // 真实的 0 照常显示，只是没有可下钻的流水；箭头占位保持四张卡的数字基线一致。
-                  const drillable = metric.count > 0
-                  return (
-                    <div key={metric.label} className="flex min-w-0 flex-col">
-                      <button type="button" disabled={!drillable} onClick={() => onDrilldown({ ...view.period, ...metric.filters })}
+              {/* 统计范围一行是四张指标卡的口径说明：紧贴卡片（8px），不再悬在两节内容中间。 */}
+              <div className="space-y-2">
+                <div className="grid grid-cols-2 gap-2 lg:grid-cols-4">
+                  {view.metrics.map(metric => {
+                    // 真实的 0 照常显示，只是没有可下钻的流水；箭头占位保持四张卡的数字基线一致。
+                    // 口径说明放按钮内、数字下方：放外面会把那张卡的可点区域压矮，四张卡底边不齐。
+                    const drillable = metric.count > 0
+                    return (
+                      <button key={metric.label} type="button" disabled={!drillable} onClick={() => onDrilldown({ ...view.period, ...metric.filters })}
                         className="flex min-h-20 min-w-0 flex-1 flex-col rounded-xl border border-border p-3 text-left outline-none transition-colors enabled:hover:border-brand-line enabled:hover:bg-brand-soft focus-visible:ring-2 focus-visible:ring-ring disabled:cursor-default sm:p-4">
                         <span className="flex items-center justify-between gap-1 text-xs font-medium leading-4 text-muted-foreground">
                           {metric.label}
                           <ChevronRight size={13} className={`shrink-0 ${drillable ? '' : 'invisible'}`} aria-hidden="true" />
                         </span>
                         <span className="mt-2 block font-mono text-xl font-semibold leading-7 tabular-nums">{metric.count}</span>
+                        <span className="mt-1 block text-xs leading-[18px] text-muted-foreground">{metric.note}</span>
                       </button>
-                      {metric.note && <p className="mt-1 px-1 text-xs leading-[18px] text-muted-foreground">{metric.note}</p>}
-                    </div>
-                  )
-                })}
+                    )
+                  })}
+                </div>
+                <p className="break-words text-xs leading-5 text-muted-foreground" title={view.range.full || undefined}>
+                  统计范围：<time dateTime={view.summary.since}>{view.range.from}</time> ～ <time dateTime={view.summary.until}>{view.range.to}</time>
+                  {/* 时间非法时共享格式化返回空串（from 为「时间未知」），此时不渲染空的时区括号。 */}
+                  {view.range.zone && <>（{view.range.zone}）</>}
+                </p>
               </div>
-              <p className="break-words text-xs leading-5 text-muted-foreground">
-                统计窗口：<time dateTime={view.summary.since}>{formatEventTimeFull(view.summary.since)}</time> 至 <time dateTime={view.summary.until}>{formatEventTimeFull(view.summary.until)}</time>
-              </p>
               <section className="space-y-2" aria-label="按处理状态统计">
                 <h3 className="text-sm font-semibold">处理状态</h3>
                 <div className="flex flex-wrap gap-2">
@@ -106,14 +112,14 @@ export default function AutoLoopRoutingStats({ summary, loading, error, days, on
                       {EVENT_OUTCOME[outcome].label}<span className="font-mono tabular-nums text-muted-foreground">{view.summary.outcomes[outcome]}</span>
                     </Button>
                   ))}
-                  {!view.summary.received && <p className="text-xs leading-5 text-muted-foreground">当前时间范围内没有收到事件。</p>}
+                  {!view.summary.received && <p className="text-xs leading-5 text-muted-foreground">此时间范围内没有收到事件</p>}
                 </div>
               </section>
-              <section className="space-y-2" aria-label="规则命中排行">
-                <h3 className="text-sm font-semibold">规则命中排行</h3>
+              <section className="space-y-2" aria-label="命中规则排行">
+                <h3 className="text-sm font-semibold">命中规则排行</h3>
                 {view.summary.rules.length ? (
                   <div className="overflow-hidden rounded-xl border border-border">
-                    <table className="w-full table-fixed text-sm" aria-label="规则命中排行">
+                    <table className="w-full table-fixed text-sm" aria-label="命中规则排行">
                       <thead className="border-b border-border bg-muted text-xs text-muted-foreground">
                         <tr><th scope="col" className="px-3 py-2.5 text-left font-medium">规则</th><th scope="col" aria-sort="descending" className="w-32 px-3 py-2.5 text-right font-medium">命中事件数</th></tr>
                       </thead>
@@ -132,7 +138,7 @@ export default function AutoLoopRoutingStats({ summary, loading, error, days, on
                   </div>
                 ) : (
                   <div className="flex items-center gap-2 rounded-xl border border-border px-3 py-4 text-sm text-muted-foreground">
-                    <BarChart3 size={15} className="shrink-0" aria-hidden="true" />此时间范围内没有规则命中记录。
+                    <BarChart3 size={15} className="shrink-0" aria-hidden="true" />此时间范围内没有规则命中记录
                   </div>
                 )}
               </section>

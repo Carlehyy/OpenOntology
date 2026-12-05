@@ -29,13 +29,13 @@ export function ActionSteps({ steps }: { steps: AutoLoopTraceStep[] }) {
       <h3 className="text-sm font-medium">动作步骤</h3>
       {steps.length === 0 && <p className="text-xs text-muted-foreground">尚无动作步骤。</p>}
       {steps.map(step => (
-        <div key={step.id} className="rounded-lg border border-border p-3 text-xs">
+        // 步骤 ID 是技术标识：默认收起到卡片悬停提示，不再占一行可见文本。
+        <div key={step.id} title={`步骤 ${step.id}`} className="rounded-lg border border-border p-3 text-xs">
           <div className="flex flex-wrap items-center gap-2">
             <span className="break-words font-medium">{EVENT_ACTION_LABEL[step.kind] ?? step.kind}</span>
             <Badge variant={step.state === 'confirmed' ? 'success' : ['unknown', 'failed'].includes(step.state) ? 'warning' : 'secondary'}>{STEP_LABEL[step.state]}</Badge>
           </div>
-          {step.remoteObjectId && <p className="mt-1 break-all">Multica {step.kind === 'issue.comment' ? '评论' : '任务'}编号 <span className="font-mono">{step.remoteObjectId}</span></p>}
-          <p className="mt-1 break-all text-muted-foreground">步骤 {step.id}</p>
+          {step.remoteObjectId && <p className="mt-1 break-all">任务中心的{step.kind === 'issue.comment' ? '评论' : '任务'}编号 <span className="font-mono">{step.remoteObjectId}</span></p>}
           {step.error && <p className="mt-2 whitespace-pre-wrap break-words text-[var(--color-danger)]">{EVENT_ERROR_LABEL[step.error] ?? step.error}</p>}
         </div>
       ))}

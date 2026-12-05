@@ -8,6 +8,7 @@ import { Button } from '@/components/ui/Button'
 import { ConfirmDialog } from '@/components/ui/ConfirmDialog'
 import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from '@/components/ui/select'
 import { textAreaClass } from './AutoLoopDetails'
+import { routingPromptLabel } from './autoloopDisplay'
 
 const PROMPT_LIMIT = 8_000
 const SAMPLE_LIMIT = 32_768
@@ -15,11 +16,6 @@ const SAMPLE = JSON.stringify({
   title: '库存核对需要确认',
   body: '两个来源的库存数不一致。请人工选择以盘点数为准，或暂缓发布。',
 }, null, 2)
-
-export function routingPromptLabel(version: number, promptText: string | null) {
-  if (promptText != null) return `自定义 v${version}`
-  return version ? `平台默认（v${version}）` : '平台默认'
-}
 
 function conflictPolicy(error: unknown) {
   const detail = (error as { detail?: { code?: string; current?: AutoLoopRoutingPolicy } } | undefined)?.detail
@@ -126,7 +122,7 @@ export default function RoutingPolicyEditor({ policy, onPolicyChange, onDirtyCha
       const current = await autoloopApi.updateRoutingPolicy({ expectedVersion, promptText: value })
       onPolicyChange(current)
       onDirtyChange(false)
-      toast.success(value == null ? '已恢复平台默认提示词' : '研判提示词已更新', { description: '应用于此后开始的研判。' })
+      toast.success(value == null ? '已恢复内置提示词' : '研判提示词已更新', { description: '应用于此后开始的研判。' })
       onSaved()
     } catch (error) {
       if (!applyConflict(error)) setSaveError('保存失败，输入已保留。请重试。')
@@ -139,7 +135,7 @@ export default function RoutingPolicyEditor({ policy, onPolicyChange, onDirtyCha
   return <>
     <div className="min-h-0 flex-1 space-y-5 overflow-y-auto p-4 sm:p-5">
       <div className="flex flex-wrap items-center gap-2">
-        <Button type="button" variant="ghost" className="max-md:h-11" disabled={saving} onClick={onBack}><ArrowLeft size={16} aria-hidden="true" />返回研判</Button>
+        <Button type="button" variant="ghost" className="max-md:h-11" disabled={saving} onClick={onBack}><ArrowLeft size={16} aria-hidden="true" />返回助手研判</Button>
         {dirty && <Badge variant="secondary">未保存更改</Badge>}
       </div>
       <div className="space-y-2">
@@ -186,9 +182,9 @@ export default function RoutingPolicyEditor({ policy, onPolicyChange, onDirtyCha
         {policy.promptText != null && <Button type="button" variant="ghost" className="mr-auto max-md:h-11" disabled={saving || conflict} onClick={() => setRestoreOpen(true)}><RotateCcw size={16} aria-hidden="true" />恢复默认</Button>}
         <Button type="button" variant="ghost" className="max-md:h-11" disabled={saving} onClick={onBack}>取消</Button>
         <Button type="button" variant="outline" className="max-md:h-11" disabled={saving || conflict} loading={previewing} onClick={() => void preview()}><FlaskConical size={16} aria-hidden="true" />试运行</Button>
-        <Button type="button" className="max-md:h-11" disabled={!dirty || !promptText || conflict} loading={saving} onClick={() => void save(promptText)}>保存并启用</Button>
+        <Button type="button" className="max-md:h-11" disabled={!dirty || !promptText || conflict} loading={saving} onClick={() => void save(promptText)}>保存并生效</Button>
       </div>
     </div>
-    <ConfirmDialog layer="nested" open={restoreOpen} onClose={() => { if (!busy.current) setRestoreOpen(false) }} onConfirm={() => void save(null)} loading={saving} title="恢复平台默认提示词？" description="自定义要求将不再用于此后开始的研判。已开始的研判和历史记录不变。" confirmText="恢复默认" variant="warning" />
+    <ConfirmDialog layer="nested" open={restoreOpen} onClose={() => { if (!busy.current) setRestoreOpen(false) }} onConfirm={() => void save(null)} loading={saving} title="恢复内置提示词？" description="自定义要求将不再用于此后开始的研判。已开始的研判和历史记录不变。" confirmText="恢复默认" variant="warning" />
   </>
 }
