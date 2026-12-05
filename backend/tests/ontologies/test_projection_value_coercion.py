@@ -1,12 +1,18 @@
 """投影值 coercion 的类型保真测试（PR-C）。
 
 钉住四件事：
-1. number 精确解析——bigint 主键/编号不经 float64；小数保精确 Decimal
-   （源字面与 scale 逐字保留，goal §8 严格金额）；
+1. number 精确解析——bigint 主键/编号不经 float64；带小数尾缀的字面保精确
+   Decimal（精度与 scale 逐字保留）；
 2. date/datetime 分支——空格分隔/Z 后缀等入库形态归一为实例契约可接受的
    ISO 输出（修复"保存放行、投影后校验整批回滚"）；
 3. 输出与 formal_modeling.validation 的 fromisoformat 口径一致；
 4. 精确 Decimal 可直接通过实例契约的 number 校验（数值域统一）。
+
+归属：本文件只钉 _coerce_props_to_type 这一层的类型分派、int/Decimal
+类型身份、ISO 输出形态与报错翻译，参数化入参只取能区分这些分支的代表值；
+数值/时间字面解析的全量边界（小数、科学计数、下划线、严格金额 scale-4、
+空格/T 分隔的 naive 形态、非 ISO 拒绝等）归 tests/shared/test_numeric_utils.py
+与 tests/shared/test_time_utils.py。
 """
 import datetime as dt
 from decimal import Decimal
@@ -22,6 +28,9 @@ def _typed(**name_type: str) -> list[dict]:
     return [{"name": name, "type": type_} for name, type_ in name_type.items()]
 
 
+# 只留能区分 coercion 层分支的代表值（纯整数→int、带 scale 字面→精确
+# Decimal、千分位剥离、int64 上界、负号）；小数/科学计数/下划线/严格金额
+# scale-4 等字面解析的全量边界归 tests/shared/test_numeric_utils.py。
 @pytest.mark.parametrize(
     ("raw", "expected"),
     [
@@ -30,19 +39,12 @@ def _typed(**name_type: str) -> list[dict]:
         # numeric(38,2) 列经归一化产出的带小数尾缀整值文本：精度+scale
         # 都逐字保留（Decimal 与 int 比较原生相等）
         ("9007199254740993.00", Decimal("9007199254740993.00")),
+        # 千分位大整数：剥离分隔符后仍落精确 int
         ("9,007,199,254,740,993", 9007199254740993),
+        # int64 上界：远超 float64 可逐位精确的 2^53 仍不出错
         ("9223372036854775807", 9223372036854775807),
+        # 大负整数：负号不破坏精确路径
         ("-9007199254740993", -9007199254740993),
-        ("123.45", Decimal("123.45")),
-        ("3.0", Decimal("3.0")),
-        ("1,234", 1234),
-        ("1e3", Decimal("1E+3")),
-        # Python 数值文本下划线语义：int()/float() 本就接受，钉住防"收紧"
-        ("1_0", 10),
-        # goal §8 严格金额：scale-4 字面逐字保留，绝不折成 100.5/7
-        ("100.5000", Decimal("100.5000")),
-        ("50.2500", Decimal("50.2500")),
-        ("7.0000", Decimal("7.0000")),
     ],
 )
 def test_number_coercion_exact(raw, expected):
@@ -90,14 +92,17 @@ def test_date_coercion_truncates_to_day(raw, expected):
     dt.date.fromisoformat(props["d"])
 
 
+# 分隔符等解析变体在 tests/shared/test_time_utils.py 检查。
+# 这里验证投影输出的时分秒、日期补午夜和时区偏移。
 @pytest.mark.parametrize(
     ("raw", "expected"),
     [
         ("2026-01-15 10:30:00", "2026-01-15T10:30:00"),
-        ("2026-01-15T10:30:00", "2026-01-15T10:30:00"),
+        # date-only 补午夜：naive 输出不带偏移后缀
         ("2026-01-15", "2026-01-15T00:00:00"),
-        ("2026-01-15T10:30:00Z", "2026-01-15T10:30:00+00:00"),
+        # 空格分隔与 Z 后缀同时归一："T" 分隔 + 显式 UTC 偏移的精确输出
         ("2026-01-15 10:30:00Z", "2026-01-15T10:30:00+00:00"),
+        # 显式非零偏移原样保留（不折 UTC）
         ("2026-01-15 10:30:00+08:00", "2026-01-15T10:30:00+08:00"),
     ],
 )

@@ -1744,7 +1744,7 @@ async function expectDescriptionBelowTitle(dialog: Locator, title: string, descr
 test('弹窗头部文字列：描述排在标题下方（top 不小于标题 bottom），不与标题并排', async ({ page }) => {
   await mockIntegrated(page)
   await page.goto(deepLink)
-  await expectDescriptionBelowTitle(detailDialog(page), '订单源', /^public\.orders · 连接「/)
+  await expectDescriptionBelowTitle(detailDialog(page), '订单源', /^public\.orders · 连接「PostgreSQL 测试源」$/)
   await waitForPreviewRows(page)
   await page.getByRole('button', { name: '新增记录', exact: true }).click()
   await expectDescriptionBelowTitle(recordEditor(page, '新增源记录'), '新增源记录', /^将直接写入源表 public\.orders，/)

@@ -66,6 +66,8 @@ def test_shared_cache_aside_hit_returns_cached_value(fake_client):
     assert first == {"v": 1}
     assert second == first
     assert len(calls) == 1
+    # 未命中回填确实写入 Redis（fake store）：第二次命中读的是缓存值
+    assert "ob:test:k" in fake_client.store
 
 
 def test_shared_cache_aside_builder_exception_not_cached(fake_client):

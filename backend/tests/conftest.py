@@ -119,9 +119,15 @@ def setup_db():
     from app.model_registry import import_all_models
 
     import_all_models()
-    Base.metadata.create_all(bind=engine)
+    # sqlite3's legacy transaction mode does not start a transaction for DDL.
+    # Batch schema changes while keeping a fresh schema for each test.
+    with engine.begin() as conn:
+        conn.exec_driver_sql("BEGIN")
+        Base.metadata.create_all(bind=conn)
     yield
-    Base.metadata.drop_all(bind=engine)
+    with engine.begin() as conn:
+        conn.exec_driver_sql("BEGIN")
+        Base.metadata.drop_all(bind=conn)
 
 @pytest.fixture
 def db():

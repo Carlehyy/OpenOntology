@@ -221,9 +221,11 @@ describe('parseActionOutcome / confirmationOutcomeView (no fake completion)', ()
   }
 
   it('parses the contract payload and treats missing assetKind/status as no outcome', () => {
-    const outcome = parseActionOutcome({ ...baseOutcome, receiptId: 'r-9' })
+    const outcome = parseActionOutcome({ ...baseOutcome, versionId: 'v-3', receiptId: 'r-9' })
     assert.ok(outcome)
     assert.equal(outcome.affectedRows, 1)
+    // versionId 显式透传：manual 横幅「版本 v-3」标识的底层事实
+    assert.equal(outcome.versionId, 'v-3')
     assert.equal(outcome.receiptId, 'r-9')
     assert.equal(parseActionOutcome(null), null)
     assert.equal(parseActionOutcome({}), null)

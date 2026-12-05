@@ -64,6 +64,13 @@ def _production_settings(**updates):
 
 
 def test_existing_production_can_keep_secret_key_derived_encryption():
+    """The no-override production baseline is legal for two contracts.
+
+    - ``ENCRYPTION_KEY`` stays optional: an existing deployment keeps
+      secret-key-derived encryption for its historical ciphertext.
+    - All five ``MULTICA_DEFAULT_*`` values empty is the legal "no deployment
+      default" state.
+    """
     assert production_config_errors(_production_settings()) == []
 
 
@@ -312,9 +319,9 @@ def _multica_default(**overrides):
     return values
 
 
-def test_production_accepts_unconfigured_multica_default():
-    """All five values empty is the legal "no deployment default" state."""
-    assert production_config_errors(_production_settings()) == []
+# The unconfigured state (all five values empty) is the legal "no deployment
+# default". It is asserted once, by the no-override production baseline
+# ``test_existing_production_can_keep_secret_key_derived_encryption``.
 
 
 def test_production_accepts_complete_multica_default_configuration():

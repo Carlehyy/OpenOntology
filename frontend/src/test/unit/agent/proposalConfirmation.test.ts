@@ -189,24 +189,12 @@ describe('resultBannerView (outcome-aware, no fake completion)', () => {
     assert.ok(!/事实流/.test(view.text))
   })
 
-  it('succeeded + curated applied is a legitimate approved-effective success', () => {
-    const view = resultBannerView({ state: 'succeeded', outcome: outcome('curated', 'applied', { reviewId: 'rev-2' }) })
-    assert.equal(view.tone, 'success')
-    assert.match(view.text, /审核已批准/)
-  })
-
-  it('succeeded + manual applied surfaces the new data version', () => {
-    const view = resultBannerView({ state: 'succeeded', outcome: outcome('manual', 'applied', { versionId: 'v-9' }) })
-    assert.equal(view.tone, 'success')
-    assert.match(view.text, /新版本/)
-    assert.match(view.text, /v-9/)
-  })
-
   it('succeeded + integrated applied reports affected rows and receipt id', () => {
     const view = resultBannerView({ state: 'succeeded', outcome: outcome('integrated', 'applied', { receiptId: 'rc-5' }) })
     assert.equal(view.tone, 'success')
     assert.match(view.text, /影响 1 行/)
-    assert.match(view.text, /rc-5/)
+    // 横幅把 outcome.detail 以全角括号原样拼接到主文案末尾（准确拼接格式）
+    assert.ok(view.text.endsWith('（回执 rc-5）'), view.text)
   })
 
   it('unknown + unknown outcome forbids retry and never claims effectiveness', () => {

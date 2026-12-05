@@ -1,14 +1,16 @@
 """任务池读接口缓存：键/失效/命中/降级语义。
 
-不依赖真实 Redis：用假客户端验证缓存行为；fail-open 测试在无 Redis 的
-测试环境下天然走降级路径（本机若恰好有 Redis 也只会得到相同结果断言）。
-conftest 已将 PIPELINE_TASK_CACHE_ENABLED 置 false，本文件的用例按需
-显式开启。
+用假客户端或模拟初始化失败验证缓存行为。conftest 将
+PIPELINE_TASK_CACHE_ENABLED 置 false，本文件按需显式开启。
+
+本文件验证任务池的键、失效、开关、端点接线和首次访问降级。
+共享缓存的命中、builder 异常与退避窗口由 test_pipeline_redis_cache.py 验证。
 """
 from __future__ import annotations
 
+from unittest.mock import Mock
+
 import pytest
-from fastapi import HTTPException
 
 from app.data_channel.pipeline_tasks import cache as pt_cache
 from app.shared import redis_cache
@@ -45,39 +47,15 @@ def cache_on(monkeypatch):
     monkeypatch.setattr(pt_cache, "_enabled", lambda: True)
 
 
-def test_cache_aside_hit_and_miss(fake_client, cache_on):
-    calls = {"n": 0}
-
-    def builder():
-        calls["n"] += 1
-        return {"rows": calls["n"]}
-
-    first = redis_cache.cache_aside("ob:pt:test", 60, builder)
-    second = redis_cache.cache_aside("ob:pt:test", 60, builder)
-    assert first == {"rows": 1}
-    assert second == {"rows": 1}
-    assert calls["n"] == 1
-    assert "ob:pt:test" in fake_client.store
-
-
-def test_cache_aside_does_not_swallow_builder_errors(fake_client, cache_on):
-    def boom():
-        raise HTTPException(404, "gone")
-
-    with pytest.raises(HTTPException):
-        redis_cache.cache_aside("ob:pt:boom", 60, boom)
-    assert "ob:pt:boom" not in fake_client.store
-
-
 def test_fail_open_without_redis(monkeypatch, cache_on):
-    """Redis 不可用时必须静默降级：builder 结果原样返回。"""
+    """首次初始化失败时照常直查，回填阶段不会再次初始化客户端。"""
     monkeypatch.setattr(redis_cache, "_client", None)
     monkeypatch.setattr(redis_cache, "_client_failed_at", 0.0)
+    from_url = Mock(side_effect=ValueError("invalid test Redis URL"))
+    monkeypatch.setattr(redis_cache.Redis, "from_url", from_url)
 
-    def builder():
-        return {"ok": True}
-
-    assert redis_cache.cache_aside("ob:pt:test", 5, builder) == {"ok": True}
+    assert pt_cache.cached_call("ob:pt:test", 5, lambda: {"ok": True}) == {"ok": True}
+    from_url.assert_called_once()
 
 
 def test_invalidate_all_bumps_versions_and_changes_keys(fake_client, cache_on):

@@ -195,11 +195,13 @@ class FakeConnector:
         self.probe_calls: list[tuple[str, str, str, dict]] = []
         self.probe_result = {"dialect": "postgresql", "lsn": 100}
         self.probe_error = None
+        self.probe_started = threading.Event()
         self.probe_gate: threading.Event | None = None
 
     def emit_coverage_probe(self, source, capture_id, token):
         self.probe_calls.append(
             (source.id, capture_id, token, copy.deepcopy(source.config)))
+        self.probe_started.set()
         if self.probe_gate is not None:
             self.probe_gate.wait()
         if self.probe_error is not None:
@@ -1626,10 +1628,11 @@ def _start_pending_probe(harness, capture, db):
     """Child running with its first probe blocked inside source IO."""
     gate = harness.probe_gate()
     harness.tick(settle=False)
-    harness.drain()  # durable offset read
+    assert harness.drain()  # durable offset read
     harness.tick(settle=False)
-    harness.drain()  # source preflight/resume
+    assert harness.drain()  # source preflight/resume
     harness.tick(settle=False)  # start child + commit token + submit probe
+    assert harness.connector.probe_started.wait(timeout=2)
     db.expire_all()
     return gate
 
@@ -1667,7 +1670,9 @@ def test_coverage_probe_timeout_retries_the_same_durable_token(
     _write_offsets(harness, capture.id)
 
     gate = _start_pending_probe(harness, capture, db)
-    first_token = harness.connector.probe_calls[-1][2]
+    # ``probe_calls`` is appended on a pool thread, so it is never read right
+    # after a submit: the committed token is the oracle for both attempts.
+    first_token = _capture_row(db, capture.id).coverage_probe["pending"]["id"]
     item = harness.supervisor.processes[capture.id]
     assert item.probe_future is not None
 
@@ -1678,15 +1683,15 @@ def test_coverage_probe_timeout_retries_the_same_durable_token(
     assert item.next_probe_at > harness.clock["now"]
 
     gate.set()
-    harness.drain()  # the abandoned worker finishes without blocking apply
+    assert harness.drain()  # bounded: the abandoned attempt really returned
     harness.advance(RETRY_SECONDS + 1)
     harness.tick(settle=False)  # retry with the same pending token
-    assert harness.connector.probe_calls[-1][2] == first_token
-    assert sum(1 for call in harness.connector.probe_calls
-               if call[2] == first_token) == 2
+    assert harness.drain()  # bounded: the retry emitted before it is inspected
+    assert [call[2] for call in harness.connector.probe_calls] == [
+        first_token, first_token,
+    ]
 
-    harness.drain()
-    harness.tick(settle=False)
+    harness.tick(settle=False)  # completed retry is recorded on the next tick
     db.expire_all()
     recorded = _capture_row(db, capture.id).coverage_probe["pending"]
     assert recorded["id"] == first_token
@@ -1708,6 +1713,7 @@ def test_stuck_coverage_probe_never_blocks_local_apply(
             applied.append(capture_id) or 0)
 
     harness.tick(settle=False)  # child start + blocked probe submission
+    assert harness.connector.probe_started.wait(timeout=2)
     harness.tick(settle=False)  # apply keeps advancing while probe is stuck
     db.expire_all()
 

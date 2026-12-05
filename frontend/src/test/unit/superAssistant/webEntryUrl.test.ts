@@ -2,41 +2,77 @@ import assert from 'node:assert/strict'
 import { describe, it } from 'node:test'
 
 import { resolveWebUrl, resolveNativeWebUrl } from '../../../pages/super-assistant/webEntryUrl.ts'
-import { resolveWeKnoraWebUrl } from '../../../pages/super-assistant/weknoraUrl.ts'
 
-// resolveWebUrl 是 WeKnora 等同机网关入口的共用解析器（回环改写），
-// resolveNativeWebUrl 供 Kaneo 等上游注入固定 origin 的原生应用使用（不改写）。
-// WeKnora 的完整行为矩阵由 weknoraUrl.test.ts 既有用例锁定，这里只覆盖
-// 共用化后的增量契约：两种模式的回环差异、Kaneo 默认下发值与异常协议拒绝，
-// 以及 WeKnora 兼容包装与共用 helper 的等值性（重构不得改变原入口行为）。
+// 同机网关的 URL 解析规则由 resolveWebUrl 直接验证，WeKnora 包装的接线
+// 见 weknoraUrl.test.ts。Kaneo 等原生应用用 resolveNativeWebUrl 保留配置的 origin。
 describe('resolveWebUrl', () => {
-  it('WeKnora 路径：Kaneo 默认回环下发值（https://localhost:8445）在改写模式下换当前访问主机', () => {
-    assert.equal(resolveWebUrl('https://localhost:8445', '10.96.12.56'), 'https://10.96.12.56:8445')
-    assert.equal(resolveWebUrl('http://localhost:8090', 'example.internal'), 'http://example.internal:8090')
-  })
-
-  it('显式配置的公网地址原样保留', () => {
-    assert.equal(resolveWebUrl('https://kaneo.example.com:8445', '10.96.12.56'), 'https://kaneo.example.com:8445')
-  })
-
-  it('非 http(s) 协议不提供跳转', () => {
-    assert.equal(resolveWebUrl('javascript:alert(1)', '10.96.12.56'), null)
-    assert.equal(resolveWebUrl('file:///etc/passwd', '10.96.12.56'), null)
-  })
-
-  it('WeKnora 兼容包装与共用 helper 同输入同输出', () => {
-    const samples: Array<string | null | undefined> = [
+  it('非回环地址（公网 IP / 自定义域名）原样保留协议、主机与端口', () => {
+    assert.equal(
+      resolveWebUrl('https://weknora.example.com:8443', '10.96.12.56'),
       'https://weknora.example.com:8443',
-      'http://127.0.0.1:8089',
-      'javascript:x',
-      'not a url',
-      '',
-      undefined,
-      null,
-    ]
-    for (const raw of samples) {
-      assert.equal(resolveWeKnoraWebUrl(raw, '10.96.12.56'), resolveWebUrl(raw, '10.96.12.56'))
-    }
+    )
+    assert.equal(
+      resolveWebUrl('https://192.0.2.139:8444', '10.96.12.56'),
+      'https://192.0.2.139:8444',
+    )
+  })
+
+  it('localhost 回环主机替换为当前访问主机，协议与端口保留', () => {
+    assert.equal(
+      resolveWebUrl('http://localhost:8089', '10.96.12.56'),
+      'http://10.96.12.56:8089',
+    )
+    // HTTPS 回环入口同样只换主机，保留协议和端口。
+    assert.equal(
+      resolveWebUrl('https://localhost:8445', '10.96.12.56'),
+      'https://10.96.12.56:8445',
+    )
+  })
+
+  it('127.0.0.1 与 127 网段回环地址同样改写', () => {
+    assert.equal(
+      resolveWebUrl('http://127.0.0.1:8089', 'example.internal'),
+      'http://example.internal:8089',
+    )
+    assert.equal(
+      resolveWebUrl('http://127.8.8.8:8089', 'example.internal'),
+      'http://example.internal:8089',
+    )
+  })
+
+  it('IPv6 回环与未指定地址（[::1]、0.0.0.0）同样改写', () => {
+    assert.equal(
+      resolveWebUrl('http://[::1]:8089', '10.96.12.56'),
+      'http://10.96.12.56:8089',
+    )
+    assert.equal(
+      resolveWebUrl('http://0.0.0.0:8089', '10.96.12.56'),
+      'http://10.96.12.56:8089',
+    )
+  })
+
+  it('本机开发场景：浏览器就在本机时改写结果仍是 localhost', () => {
+    assert.equal(
+      resolveWebUrl('http://localhost:8089', 'localhost'),
+      'http://localhost:8089',
+    )
+  })
+
+  it('前后空白被裁剪，纯 origin 返回不补尾部斜杠', () => {
+    assert.equal(
+      resolveWebUrl('  https://weknora.example.com:8443/  ', '10.96.12.56'),
+      'https://weknora.example.com:8443',
+    )
+  })
+
+  it('非 http(s) 协议或非法 URL 返回 null，不提供跳转', () => {
+    assert.equal(resolveWebUrl('javascript:alert(1)', '10.96.12.56'), null)
+    assert.equal(resolveWebUrl('file:///opt/kaneo-entry.html', '10.96.12.56'), null)
+    assert.equal(resolveWebUrl('ftp://weknora.example.com', '10.96.12.56'), null)
+    assert.equal(resolveWebUrl('not a url', '10.96.12.56'), null)
+    assert.equal(resolveWebUrl('', '10.96.12.56'), null)
+    assert.equal(resolveWebUrl(undefined, '10.96.12.56'), null)
+    assert.equal(resolveWebUrl(null, '10.96.12.56'), null)
   })
 })
 

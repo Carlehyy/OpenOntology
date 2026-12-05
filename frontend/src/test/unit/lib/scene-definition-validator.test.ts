@@ -37,7 +37,7 @@ function validDefinition() {
 }
 
 describe('scene definition validator', () => {
-  it('合法定义通过（空 issue 列表）', () => {
+  it('含 events 与 ontology_concept_id 的完整合法定义通过（空 issue 列表）', () => {
     assert.deepEqual(validateDefinition(validDefinition()), [])
   })
 
@@ -176,10 +176,6 @@ describe('scene definition validator', () => {
     assert.ok(issues.some(i => i.path === 'objects[0].layout' && i.message === '缺少 layout 布局信息'))
     assert.ok(issues.some(i => i.path === 'objects[1].layout.h' && i.message === '必须是正数'))
     assert.ok(issues.some(i => i.path.startsWith('objects[1].extras') && i.message.includes('fountain')))
-  })
-
-  it('events 与 ontology_concept_id 均合法时通过（空 issue 列表）', () => {
-    assert.deepEqual(validateDefinition(validDefinition()), [])
   })
 
   it('事件 key 非 kebab-case 报错', () => {

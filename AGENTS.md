@@ -168,7 +168,9 @@ app/services/v2/graph/neo4j_service.py
 3. 检查受影响入口、调用方、测试、配置、迁移和部署脚本。
 4. 将“原样移动”“导入路径调整”“逻辑重构”“格式化”分开提交。
 5. 先运行受影响测试，再运行本文件第 5 节要求的完整门禁。
-6. 在 PR 中记录执行命令、结果、未执行项及原因。
+6. 在 PR 中记录执行命令、结果、未执行项及原因。增删测试时按
+   [用例的新增与删减](docs/development/testing.md#用例的新增与删减) 说明独有故障、
+   接手的保留断言与实际用例数变化。
 
 禁止以“只是移动文件”为理由跳过测试。Python import、monkeypatch 路径、
 相对 fixture 路径、Vite alias、Docker context 和 Compose 相对路径都会因

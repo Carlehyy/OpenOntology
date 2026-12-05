@@ -134,20 +134,7 @@ describe('kernel call status with asset outcome', () => {
     assert.ok(!view.label.includes('已执行成功'))
   })
 
-  it('succeeded + curated applied is a legitimate approved-effective success', () => {
-    const view = callStatusView({
-      call_id: 'c11', status: 'closed', outcome: 'completed',
-      capability_key: 'ontology.action',
-      confirmation: withOutcome('succeeded', {
-        assetKind: 'curated', status: 'applied', operation: 'update',
-        affectedRows: 1, datasetId: 'ds-1', reviewId: 'rev-2',
-      }),
-    })
-    assert.equal(view.tone, 'success')
-    assert.match(view.label, /审核已批准/)
-  })
-
-  it('succeeded + manual applied surfaces the new data version', () => {
+  it('succeeded + manual applied surfaces the new data version (success passthrough)', () => {
     const view = callStatusView({
       call_id: 'c12', status: 'closed', outcome: 'completed',
       capability_key: 'ontology.action',
