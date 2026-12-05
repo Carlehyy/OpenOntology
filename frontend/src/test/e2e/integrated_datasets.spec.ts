@@ -1727,10 +1727,15 @@ test('字段表单与 JSON 编辑器双向切换：内容来回序列化，非�
 
 /** 头部文字列契约：描述另起一行排在标题下方（top ≥ 标题 bottom），不得回到与标题并排。 */
 async function expectDescriptionBelowTitle(dialog: Locator, title: string, description: RegExp) {
-  const [titleBox, descriptionBox] = await Promise.all([
-    dialog.getByRole('heading', { name: title, exact: true }).boundingBox(),
-    dialog.getByText(description).boundingBox(),
-  ])
+  const heading = dialog.getByRole('heading', { name: title, exact: true })
+  const caption = dialog.getByText(description)
+  await expect(heading).toBeVisible()
+  await expect(caption).toBeVisible()
+  // 弹窗入场动画（0.22s scale 0.97→1）挂在弹窗根节点上，期间文字列被整体缩放、
+  // 间距不足 4px；等根节点动画结束后再读几何，否则并发运行时会读到缩放中的亚像素值。
+  await dialog.evaluate(element =>
+    Promise.all(element.getAnimations({ subtree: true }).map(animation => animation.finished)).catch(() => undefined))
+  const [titleBox, descriptionBox] = await Promise.all([heading.boundingBox(), caption.boundingBox()])
   expect(titleBox, `${title} 标题应已完成布局`).not.toBeNull()
   expect(descriptionBox, `${title} 描述应已完成布局`).not.toBeNull()
   expect(descriptionBox!.y).toBeGreaterThanOrEqual(titleBox!.y + titleBox!.height)
@@ -1739,7 +1744,7 @@ async function expectDescriptionBelowTitle(dialog: Locator, title: string, descr
 test('弹窗头部文字列：描述排在标题下方（top 不小于标题 bottom），不与标题并排', async ({ page }) => {
   await mockIntegrated(page)
   await page.goto(deepLink)
-  await expectDescriptionBelowTitle(detailDialog(page), '订单源', /^public\.orders · 连接 /)
+  await expectDescriptionBelowTitle(detailDialog(page), '订单源', /^public\.orders · 连接「/)
   await waitForPreviewRows(page)
   await page.getByRole('button', { name: '新增记录', exact: true }).click()
   await expectDescriptionBelowTitle(recordEditor(page, '新增源记录'), '新增源记录', /^将直接写入源表 public\.orders，/)
