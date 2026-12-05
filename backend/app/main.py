@@ -339,8 +339,19 @@ app.include_router(agent_query_router.router, prefix="/api/v2/formal", tags=["on
 # （X-OpenOntology-Run + X-OpenOntology-Run-Token）的真伪由超级助手判定：
 # 回调在组合根注入，本体域不 import 超级助手；未注入时运行凭据恒拒绝。
 from app.ontologies.mcp.server import register_routes as register_ontology_mcp_routes
-from app.super_assistant.engines import authorize_run_query
-register_ontology_mcp_routes(app, run_authorizer=authorize_run_query)
+from app.super_assistant.engines import (
+    DSH_COMPOSE_MCP_HOST, DSH_COMPOSE_MCP_ORIGIN, authorize_run_query, dsh_runtime,
+)
+dsh_deployment = dsh_runtime()
+register_ontology_mcp_routes(
+    app,
+    run_authorizer=authorize_run_query,
+    internal_run_host=(
+        DSH_COMPOSE_MCP_HOST
+        if dsh_deployment is not None and dsh_deployment.mcp_origin == DSH_COMPOSE_MCP_ORIGIN
+        else None
+    ),
+)
 # 本体网络 — 跨本体全局图视图（只读，PG fo_*/发布快照，不依赖 Neo4j 投影就绪）
 from app.ontologies.network import router as ontology_network_router_module
 app.include_router(

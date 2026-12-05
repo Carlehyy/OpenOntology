@@ -20,7 +20,7 @@ ENV UV_COMPILE_BYTECODE=1 \
     PATH="/app/.venv/bin:$PATH"
 
 COPY pyproject.toml uv.lock ./
-# Only deployments opting into the DSH engine need its runtime wheel.
+# Production Compose enables DSH only for the API and pipeline executor images.
 ARG SUPER_ASSISTANT_DSH_BUILD=0
 RUN if [ "$SUPER_ASSISTANT_DSH_BUILD" = 1 ]; then \
       uv sync --frozen --no-dev --no-install-project --extra dsh; \

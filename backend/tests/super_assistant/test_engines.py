@@ -69,13 +69,15 @@ def test_runtime_readiness_needs_the_pinned_sdk_and_a_valid_mcp_origin(deploymen
         "", "platform.invalid", "https://platform.invalid/api", "http://platform.invalid",
         "https://user:pw@platform.invalid", "https://platform.invalid?x=1", "https://platform.invalid/#top",
         "https://platform.invalid:0", "https://平台.invalid",
+        "http://backend", "http://backend:8001", "http://backend:8000/api",
+        "http://user@backend:8000", "http://backend:8000/?x=1",
     ):
         deployment.settings.super_assistant_dsh_mcp_origin = origin
         assert dsh_runtime() is None, origin
-    # The platform's own loopback is a valid origin wherever the engine runs.
-    deployment.settings.super_assistant_dsh_mcp_origin = "http://127.0.0.1:8000/"
     deployment.settings.environment = "production"
-    assert dsh_runtime() == DshRuntime(DSH_SDK_PROFILE, "http://127.0.0.1:8000")
+    for origin in ("http://127.0.0.1:8000/", "http://backend:8000", "http://backend:8000/"):
+        deployment.settings.super_assistant_dsh_mcp_origin = origin
+        assert dsh_runtime() == DshRuntime(DSH_SDK_PROFILE, origin.rstrip("/"))
 
 
 def test_runtime_readiness_needs_both_sdk_packages_at_the_pinned_version(deployment):
@@ -199,6 +201,25 @@ def test_every_address_eligible_here_is_one_the_worker_accepts(deployment):
             accepted_by_worker = True
         # An address admitted here must not become a Run that cannot start.
         assert accepted_by_worker or not engines._valid_url(address, origin_only=False), address
+
+    mcp_path = "/api/v2/formal/ontologies/synthetic-ontology/mcp"
+    mcp_url = f"http://backend:8000{mcp_path}"
+    request = {
+        "goal": "query", "history": [], "model": "synthetic-model", "run_id": "test-run",
+        "run_token": "synthetic-token", "base_url": "https://model.invalid/v1", "mcp_url": mcp_url,
+    }
+    assert dsh_worker._parse_request(json.dumps(request).encode())["mcp_url"] == mcp_url
+    assert not engines._valid_url(mcp_url, origin_only=False)
+    with pytest.raises(dsh_worker._Failed):
+        dsh_worker._parse_request(json.dumps({**request, "base_url": mcp_url}).encode())
+
+    for invalid_mcp in (
+        "http://backend:8000/api/health", f"http://backend:8001{mcp_path}",
+        f"http://backend.invalid:8000{mcp_path}", f"{mcp_url}?other=1",
+        "http://backend:8000/api/v2/formal/ontologies/%2E%2E/mcp",
+    ):
+        with pytest.raises(dsh_worker._Failed):
+            dsh_worker._parse_request(json.dumps({**request, "mcp_url": invalid_mcp}).encode())
 
 
 def test_model_id_rule_is_the_worker_s_rule():

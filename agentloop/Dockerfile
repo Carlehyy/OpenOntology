@@ -15,7 +15,12 @@ ENV UV_COMPILE_BYTECODE=1 \
     PATH="/app/.venv/bin:$PATH"
 
 COPY backend/pyproject.toml backend/uv.lock ./
-RUN uv sync --frozen --no-dev --no-install-project
+ARG SUPER_ASSISTANT_DSH_BUILD=0
+RUN if [ "$SUPER_ASSISTANT_DSH_BUILD" = 1 ]; then \
+      uv sync --frozen --no-dev --no-install-project --extra dsh; \
+    else \
+      uv sync --frozen --no-dev --no-install-project; \
+    fi
 COPY backend/ .
 
 # ---- AgentLoop Python 探针（自研探针，自动埋点 OpenAI SDK 等 LLM 调用）----

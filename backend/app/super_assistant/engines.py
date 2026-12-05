@@ -39,6 +39,9 @@ logger = logging.getLogger(__name__)
 
 BUILTIN = "builtin"
 DSH = "dsh"
+# Fixed origin of the ontology API on the production Compose network.
+DSH_COMPOSE_MCP_HOST = "backend:8000"
+DSH_COMPOSE_MCP_ORIGIN = f"http://{DSH_COMPOSE_MCP_HOST}"
 _DSH_SDK_VERSION = "0.2.3a3"
 # Identifies the composed read-only profile of every DSH Run: the pinned SDK
 # version together with the worker's composition (see dsh_worker.py).
@@ -95,9 +98,9 @@ class DshConfig:
 
 
 def _valid_url(value: str, *, origin_only: bool) -> bool:
-    """The worker's URL rule (``dsh_worker._validated_url``): HTTPS anywhere, or
-    plain HTTP on a loopback literal. An address the worker would refuse must
-    already be refused here, before a Run exists that cannot start."""
+    """Apply the worker's URL rules, including the fixed Compose MCP origin."""
+    if origin_only and value in {DSH_COMPOSE_MCP_ORIGIN, f"{DSH_COMPOSE_MCP_ORIGIN}/"}:
+        return True
     if (not value or len(value) > _MAX_URL_CHARS or not value.isascii()
             or any(char.isspace() or ord(char) < 32 or ord(char) == 0x7F or char == "\\" for char in value)):
         return False

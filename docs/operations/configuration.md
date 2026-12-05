@@ -993,17 +993,27 @@ Compose 服务名，以及从平台公开 API、文件公开应用和 API 地址
 API Hub 在变量展开后和每次 HTTP 重定向前检查目标，MCP 桥接须使用 MCP 自身
 的授权和确认入口。用户直接使用接口代理的既有功能保持原有权限规则。
 
-## 超级助手 DSH 执行引擎（可选）
+## 超级助手 DSH 执行引擎（生产默认启用，可显式关闭）
 
-DeepSeek Harness（DSH）默认关闭。源码环境在 `backend/` 运行
-`uv sync --frozen --group dev --extra dsh`。Compose 部署设置构建参数
-`SUPER_ASSISTANT_DSH_BUILD=1` 并重建 `backend` 和 `pipeline_executor`，两个
-镜像均使用锁定的 `0.2.3a3` SDK 和运行包。升级数据库到 `0158_assistant_engines`
-或更新版本后，为 API 和流水线执行器设置相同的 `SUPER_ASSISTANT_DSH_MCP_ORIGIN`。
-填写执行器可访问的本体 MCP 来源，使用 HTTPS 或数值回环 HTTP，省略路径。通过
-HTTPS 网关访问 MCP 时，按本页「本体助手的外部 MCP 接入」配置
-`CORS_ALLOWED_ORIGINS` 和 Host 转发。引擎目录在 POSIX 环境下检查 SDK 版本
-与 MCP 地址。
+DeepSeek Harness（DSH）在生产 Compose 中默认启用：`backend` 与
+`pipeline_executor` 的构建参数 `SUPER_ASSISTANT_DSH_BUILD` 默认为 `1`，
+两个镜像均安装锁定的 `0.2.3a3` SDK 与运行包，并默认获得相同的
+`SUPER_ASSISTANT_DSH_MCP_ORIGIN=http://backend:8000`（Compose 内网固定
+来源；该变量留空或未设置都回落到这一默认值，不能用清空的方式停用）。
+升级数据库到 `0158_assistant_engines` 或更新版本后，引擎即出现在会话引擎
+列表。源码环境仍在 `backend/` 运行 `uv sync --frozen --group dev --extra dsh`。
+DSH 原生运行时在 `pipeline_executor` 内从私有 Run 目录加载解包后的模块：
+该服务固定 `SUPER_ASSISTANT_DSH_WORK_DIR=/run/openontology-dsh`（可执行、
+`0700` 私有 tmpfs），`/tmp` 加固保持不变；调整挂载时须保留可执行位与私有
+模式。
+
+部署方可按需覆盖：执行器与平台跨网、须经外部 HTTPS 网关访问 MCP 时，在
+服务器 `.env` 为两个服务设置相同的 `SUPER_ASSISTANT_DSH_MCP_ORIGIN`
+（HTTPS 来源，省略路径），并按标准流程重新部署以重新创建两个服务的容器
+（`docker compose restart` 不会重读容器环境）；此时按本页「本体助手的
+外部 MCP 接入」配置 `CORS_ALLOWED_ORIGINS` 和 Host 转发。引擎目录在
+POSIX 环境下检查 SDK 版本与 MCP 地址：来源须为 HTTPS、数值回环 HTTP 或
+上述内网固定来源，SDK 版本不匹配时引擎隐藏，已有会话历史仍可读取。
 
 在「模型管理」创建或选用 OpenAI Chat Completions LLM 配置（类型 `openai`
 或 `compatible`）。保存 API 地址、模型名和 API Key，测试成功后启用。模型
@@ -1023,8 +1033,10 @@ Run 时可更换模型。每条文本请求创建一个独立 Run，最长五分
 助手消息呈现回复。刷新可回看已有消息，本机 SDK 进程组退出后才确认停止。失联的
 已启动 Run 不会自动重跑。
 
-停用部署中的 DSH 时，先等待或停止在途 Run，再移除 API 和执行器的
-`SUPER_ASSISTANT_DSH_MCP_ORIGIN` 并重启。保留数据库迁移可继续读取历史。
+停用部署中的 DSH 时，先等待或停止在途 Run，再在服务器 `.env` 设置
+`SUPER_ASSISTANT_DSH_BUILD=0`，并按标准流程重新部署（重建镜像并重新创建
+`backend`、`pipeline_executor` 容器，镜像不再包含 SDK）。保留数据库迁移
+可继续读取历史。
 
 ## Python 脚本流水线执行网关（可选）
 

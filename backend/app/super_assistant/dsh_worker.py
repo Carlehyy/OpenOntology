@@ -269,15 +269,15 @@ def _read_request_line(state: _State) -> bytes | None:
     return None
 
 
-def _validated_url(value: object) -> str:
-    """HTTPS anywhere, or plain HTTP on a loopback literal; no credentials, query or fragment."""
+def _validated_url(value: object, *, mcp: bool = False) -> str:
+    """HTTPS or loopback HTTP, with one Compose origin for ontology MCP."""
     if (
         not isinstance(value, str) or not value or len(value) > 2048 or not value.isascii()
         or any(char.isspace() or ord(char) < 0x20 or ord(char) == 0x7F or char == "\\" for char in value)
     ):
         raise _Failed("request")
-    parts = urllib.parse.urlsplit(value)
     try:
+        parts = urllib.parse.urlsplit(value)
         port = parts.port
     except ValueError:
         raise _Failed("request") from None
@@ -285,9 +285,16 @@ def _validated_url(value: object) -> str:
         parts.scheme not in {"https", "http"} or not parts.hostname or port == 0
         or parts.username is not None or parts.password is not None
         or parts.query or parts.fragment
-        or (parts.scheme == "http" and parts.hostname not in _LOOPBACK_HOSTS)
     ):
         raise _Failed("request")
+    if parts.scheme == "http" and parts.hostname not in _LOOPBACK_HOSTS:
+        # The isolated entry point cannot import engines.py. Keep the authority
+        # in sync with its DSH_COMPOSE_MCP_ORIGIN.
+        if not (mcp and parts.netloc == "backend:8000" and re.fullmatch(
+            r"/api/v2/formal/ontologies/(?!\.{1,2}/)[^/]+/mcp/?",
+            urllib.parse.unquote(parts.path),
+        )):
+            raise _Failed("request")
     return value
 
 
@@ -328,7 +335,7 @@ def _parse_request(data: bytes) -> dict[str, Any]:
         "history": history,
         "model": model,
         "base_url": _validated_url(request.get("base_url")).rstrip("/"),
-        "mcp_url": _validated_url(request.get("mcp_url")),
+        "mcp_url": _validated_url(request.get("mcp_url"), mcp=True),
         "run_id": run_id,
         "run_token": run_token,
     }

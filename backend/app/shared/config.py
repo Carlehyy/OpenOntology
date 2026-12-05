@@ -206,6 +206,8 @@ class Settings(BaseSettings):
 
     # Optional MCP origin for the DSH executor. Models come from Model Management.
     super_assistant_dsh_mcp_origin: str = ""
+    # Parent for private Run directories on an executable filesystem.
+    super_assistant_dsh_work_dir: str = ""
     # 自主 agent 模式（PLAN→EXECUTE→VERIFY，对标 small-rust-hermes run_agent）的
     # 迭代上限；独立于普通对话的 max_tool_rounds，仅在 agent_mode=True 时生效
     super_assistant_agent_max_iterations: int = 50

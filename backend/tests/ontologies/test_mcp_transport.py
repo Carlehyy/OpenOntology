@@ -626,7 +626,7 @@ def test_register_routes_scopes_run_authorizer_to_its_own_endpoint():
         return None
 
     wired, plain = Starlette(), Starlette()
-    mcp_server.register_routes(wired, run_authorizer=authorizer)
+    mcp_server.register_routes(wired, run_authorizer=authorizer, internal_run_host="backend:8000")
     mcp_server.register_routes(plain)
 
     wired_endpoints = {id(route.endpoint) for route in wired.router.routes}
@@ -638,6 +638,8 @@ def test_register_routes_scopes_run_authorizer_to_its_own_endpoint():
         for route in wired.router.routes
     )
     assert all(route.endpoint._run_authorizer is None for route in plain.router.routes)
+    assert all(route.endpoint._internal_run_host == "backend:8000" for route in wired.router.routes)
+    assert all(route.endpoint._internal_run_host is None for route in plain.router.routes)
 
 
 def test_run_credentials_rejected_without_wired_callback():
@@ -926,8 +928,9 @@ def test_run_credentials_format_limits(client, admin_user, stub_service, run_aut
 
 
 def test_run_credentials_keep_host_and_origin_guards(
-    client, admin_user, stub_service, run_authorizer
+    client, admin_user, stub_service, run_authorizer, monkeypatch
 ):
+    monkeypatch.setattr(mcp_server.settings, "cors_allowed_origins", "")
     run_authorizer.user = admin_user
     response = client.post(
         MCP_PATH,
@@ -942,6 +945,43 @@ def test_run_credentials_keep_host_and_origin_guards(
     assert response.status_code == 400
     assert response.json()["code"] == "invalid_host"
     assert run_authorizer.calls == []
+
+    internal_host = "backend:8000"
+    run_headers = _run_headers(Host=internal_host)
+    monkeypatch.setattr(_mounted_endpoint(), "_internal_run_host", None)
+    response = client.post(MCP_PATH, headers=run_headers, json=_rpc("tools/list"))
+    assert response.status_code == 400
+    assert response.json()["code"] == "invalid_host"
+
+    monkeypatch.setattr(_mounted_endpoint(), "_internal_run_host", internal_host)
+    for headers in (
+        _mcp_headers(Host=internal_host),
+        {**run_headers, "X-OpenOntology-Run-Token": ""},
+        {**run_headers, "Origin": "http://backend:8000"},
+        {**run_headers, "Host": "backend:8001"},
+        {**run_headers, "Host": "backend"},
+        [*run_headers.items(), ("Host", "backend.invalid")],
+    ):
+        response = client.post(MCP_PATH, headers=headers, json=_rpc("tools/list"))
+        assert response.status_code == 400
+        assert response.json()["code"] == "invalid_host"
+    assert client.options(MCP_PATH, headers=run_headers).status_code == 400
+    assert run_authorizer.calls == []
+
+    run_authorizer.user = None
+    response = client.post(MCP_PATH, headers=run_headers, json=_rpc("tools/list"))
+    assert response.status_code == 401
+    assert response.json()["code"] == "invalid_credentials"
+
+    run_authorizer.user = admin_user
+    response = client.post(
+        MCP_PATH,
+        headers=run_headers,
+        json=_rpc("tools/call", {"name": "ontology_query", "arguments": {"queryText": "q"}}),
+    )
+    assert response.status_code == 200
+    assert response.json()["result"]["structuredContent"]["userId"] == admin_user.id
+    assert [args for _, *args in run_authorizer.calls] == [[RUN_ID, RUN_TOKEN, ONTOLOGY_ID]] * 3
 
 
 def test_run_credentials_bypass_password_authentication(

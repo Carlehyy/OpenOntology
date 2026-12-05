@@ -1224,8 +1224,101 @@ if command -v docker >/dev/null 2>&1 \
       exit 1
     fi
   done
+  # DSH 默认部署的合成 env 解析：默认、显式 SUPER_ASSISTANT_DSH_BUILD=0 与
+  # 外部 HTTPS 来源覆盖三种插值都只用渲染证明，不在 CI 重建镜像——opt-out
+  # 镜像不含 SDK 是部署方的显式选择，运行时 dsh_runtime() 会如实不可用。
+  cp "$compose_render_tmp/render.env" "$compose_render_tmp/dsh-optout.env"
+  printf '%s\n' 'SUPER_ASSISTANT_DSH_BUILD=0' >>"$compose_render_tmp/dsh-optout.env"
+  cp "$compose_render_tmp/render.env" "$compose_render_tmp/dsh-override.env"
+  printf '%s\n' 'SUPER_ASSISTANT_DSH_MCP_ORIGIN=https://dsh-mcp.example.invalid' \
+    >>"$compose_render_tmp/dsh-override.env"
+  cd "$REPO_ROOT" && docker compose \
+    --env-file "$compose_render_tmp/dsh-optout.env" \
+    -f docker-compose.prod.yml --profile multica config \
+    >"$compose_render_tmp/prod-dsh-optout.yml" 2>/dev/null
+  cd "$REPO_ROOT" && docker compose \
+    --env-file "$compose_render_tmp/dsh-override.env" \
+    -f docker-compose.prod.yml --profile multica config \
+    >"$compose_render_tmp/prod-dsh-override.yml" 2>/dev/null
+  rendered_dsh_lines() {
+    local rendered="$1" service="$2"
+    awk -v service="  $service:" '
+      $0 == service { in_service = 1 }
+      in_service && NR > 1 && $0 ~ /^  [A-Za-z0-9_-]+:/ && $0 != service { exit }
+      in_service && /SUPER_ASSISTANT_DSH_/ { print }
+    ' "$rendered"
+  }
+  for service in backend pipeline_executor; do
+    default_dsh_lines="$(rendered_dsh_lines "$compose_render_tmp/prod-rendered.yml" "$service")"
+    optout_dsh_lines="$(rendered_dsh_lines "$compose_render_tmp/prod-dsh-optout.yml" "$service")"
+    override_dsh_lines="$(rendered_dsh_lines "$compose_render_tmp/prod-dsh-override.yml" "$service")"
+    if ! grep -Fq 'SUPER_ASSISTANT_DSH_BUILD: "1"' <<<"$default_dsh_lines" \
+      || ! grep -Fq 'SUPER_ASSISTANT_DSH_MCP_ORIGIN: http://backend:8000' \
+        <<<"$default_dsh_lines"; then
+      printf 'synthetic Compose render: %s must build the DSH runtime by default and receive the shared internal MCP origin http://backend:8000\n' "$service" >&2
+      rm -rf "$compose_render_tmp"
+      exit 1
+    fi
+    if ! grep -Fq 'SUPER_ASSISTANT_DSH_BUILD: "0"' <<<"$optout_dsh_lines" \
+      || ! grep -Fq 'SUPER_ASSISTANT_DSH_MCP_ORIGIN: http://backend:8000' \
+        <<<"$optout_dsh_lines"; then
+      printf 'synthetic Compose render: SUPER_ASSISTANT_DSH_BUILD=0 must fully opt %s out of the DSH image build while leaving the origin interpolation untouched\n' "$service" >&2
+      rm -rf "$compose_render_tmp"
+      exit 1
+    fi
+    if ! grep -Fq 'SUPER_ASSISTANT_DSH_BUILD: "1"' <<<"$override_dsh_lines" \
+      || ! grep -Fq 'SUPER_ASSISTANT_DSH_MCP_ORIGIN: https://dsh-mcp.example.invalid' \
+        <<<"$override_dsh_lines"; then
+      printf 'synthetic Compose render: an explicit external HTTPS SUPER_ASSISTANT_DSH_MCP_ORIGIN must override the internal default for %s without touching the build flag\n' "$service" >&2
+      rm -rf "$compose_render_tmp"
+      exit 1
+    fi
+  done
+  # AgentLoop 覆盖只替换 backend 的镜像构建（compose 按键合并 build.args）：
+  # 叠加渲染必须保留原文件的 SUPER_ASSISTANT_DSH_BUILD 插值——默认 1，
+  # 显式 0 仍覆盖到覆盖镜像的构建参数。
+  cd "$REPO_ROOT" && docker compose \
+    --env-file "$compose_render_tmp/render.env" \
+    -f docker-compose.prod.yml -f agentloop/compose.agentloop.yml \
+    --profile multica config >"$compose_render_tmp/prod-agentloop.yml" 2>/dev/null
+  cd "$REPO_ROOT" && docker compose \
+    --env-file "$compose_render_tmp/dsh-optout.env" \
+    -f docker-compose.prod.yml -f agentloop/compose.agentloop.yml \
+    --profile multica config >"$compose_render_tmp/prod-agentloop-optout.yml" 2>/dev/null
+  if ! grep -Fq 'SUPER_ASSISTANT_DSH_BUILD: "1"' \
+      <<<"$(rendered_dsh_lines "$compose_render_tmp/prod-agentloop.yml" backend)" \
+    || ! grep -Fq 'SUPER_ASSISTANT_DSH_BUILD: "0"' \
+      <<<"$(rendered_dsh_lines "$compose_render_tmp/prod-agentloop-optout.yml" backend)"; then
+    printf 'synthetic Compose render: the AgentLoop backend overlay must keep the merged SUPER_ASSISTANT_DSH_BUILD (default 1, explicit 0 override)\n' >&2
+    rm -rf "$compose_render_tmp"
+    exit 1
+  fi
+  # DSH 原生运行时只在 pipeline_executor 落私有可执行 Run 目录：固定
+  # SUPER_ASSISTANT_DSH_WORK_DIR 指向 exec tmpfs（0700），/tmp 加固原样保留；
+  # backend 不引入该挂载（服务级作用域，不放大写盘面）。
+  executor_rendered_block="$(awk '
+    $0 == "  pipeline_executor:" { in_service = 1 }
+    in_service && NR > 1 && $0 ~ /^  [A-Za-z0-9_-]+:/ && $0 != "  pipeline_executor:" { exit }
+    in_service { print }
+  ' "$compose_render_tmp/prod-rendered.yml")"
+  backend_rendered_block="$(awk '
+    $0 == "  backend:" { in_service = 1 }
+    in_service && NR > 1 && $0 ~ /^  [A-Za-z0-9_-]+:/ && $0 != "  backend:" { exit }
+    in_service { print }
+  ' "$compose_render_tmp/prod-rendered.yml")"
+  if ! grep -Fq 'SUPER_ASSISTANT_DSH_WORK_DIR: /run/openontology-dsh' \
+      <<<"$executor_rendered_block" \
+    || ! grep -Fq -- '- /run/openontology-dsh:size=256m,nosuid,nodev,exec,mode=0700' \
+      <<<"$executor_rendered_block" \
+    || ! grep -Fq -- '- /tmp:size=256m,nosuid,nodev' <<<"$executor_rendered_block" \
+    || grep -Fq 'openontology-dsh' <<<"$backend_rendered_block"; then
+    printf 'synthetic Compose render: pipeline_executor alone must carry the fixed DSH work dir on an exec tmpfs (mode 0700) beside the hardened /tmp, and backend must stay without it\n' >&2
+    rm -rf "$compose_render_tmp"
+    exit 1
+  fi
   rm -rf "$compose_render_tmp"
   printf 'ok compose-render-multica-defaults\n'
+  printf 'ok compose-render-dsh-defaults\n'
 else
   printf 'skipped synthetic Compose render: docker compose is unavailable in this environment (structural facts remain statically guarded)\n'
 fi
@@ -1249,6 +1342,52 @@ if [ -z "$build_step" ] \
   || ! grep -Fq 'from app.data_channel.integrated import cdc_executor, replica_executor' <<<"$build_step" \
   || grep -Eq 'secrets\.|build-arg|docker compose.* up' <<<"$build_step"; then
   printf 'Docker build must test restrictive archived source permissions and non-root executor imports, use one step-local public dbx value, and no secret/build-arg/start\n' >&2
+  exit 1
+fi
+
+# The DSH engine ships as the Compose default: backend and pipeline_executor
+# build with SUPER_ASSISTANT_DSH_BUILD defaulting to 1 and read the same fixed
+# internal MCP origin. Both knobs stay plain ${VAR:-default} interpolation so
+# an explicit BUILD=0 opt-out and an external HTTPS origin override keep
+# working through the ordinary server .env flow (no required-var hatch).
+for dsh_service in backend pipeline_executor; do
+  dsh_service_block="$(prod_service_block "$dsh_service")"
+  if ! grep -Fq 'SUPER_ASSISTANT_DSH_BUILD: ${SUPER_ASSISTANT_DSH_BUILD:-1}' \
+      <<<"$dsh_service_block" \
+    || ! grep -Fq \
+      'SUPER_ASSISTANT_DSH_MCP_ORIGIN: ${SUPER_ASSISTANT_DSH_MCP_ORIGIN:-http://backend:8000}' \
+      <<<"$dsh_service_block" \
+    || grep -Eq 'SUPER_ASSISTANT_DSH_[A-Z_]+:\?' <<<"$dsh_service_block"; then
+    printf '%s must default the DSH engine on (build arg 1 plus the shared internal MCP origin) through overridable interpolation only\n' "$dsh_service" >&2
+    exit 1
+  fi
+done
+
+# The docker-build job must prove the default DSH deployment on the images it
+# has already built: the resolved Compose model (config --format json, parsed
+# in-flight so the interpolated synthetic credentials are never printed)
+# supplies the origin and the executor's tmpfs mounts, tag resolution goes
+# through build --print only (no rebuild), both default services are probed,
+# the two probes must agree, and the native runtime must really initialize on
+# the replicated exec mount (the unpacked node bindings fail on a noexec dir).
+dsh_canary_step="$(awk '
+  /^      - name: DSH default runtime canary$/ { in_step = 1 }
+  in_step && /^      - / && !/^      - name: DSH default runtime canary$/ { exit }
+  in_step && /^  [A-Za-z0-9_-]+:/ { exit }
+  in_step { print }
+' "$DEPLOY_WORKFLOW")"
+if [ -z "$dsh_canary_step" ] \
+  || ! grep -Fq 'dsh_canary backend' <<<"$dsh_canary_step" \
+  || ! grep -Fq 'dsh_canary pipeline_executor' <<<"$dsh_canary_step" \
+  || ! grep -Fq 'config --format json' <<<"$dsh_canary_step" \
+  || ! grep -Fq 'build --print "$service"' <<<"$dsh_canary_step" \
+  || ! grep -Fq 'executor_tmpfs_args' <<<"$dsh_canary_step" \
+  || ! grep -Fq 'harness.start()' <<<"$dsh_canary_step" \
+  || ! grep -Fq 'test "$backend_canary" = "$executor_canary"' <<<"$dsh_canary_step" \
+  || grep -Eq 'secrets\.' <<<"$dsh_canary_step" \
+  || grep -E 'docker compose.*build' <<<"$dsh_canary_step" \
+    | grep -vF -- '--print' | grep -q .; then
+  printf 'the docker-build job must canary the default DSH deployment on both already-built images, taking the origin and exec tmpfs mounts from the resolved Compose model and initializing the native runtime there, without printing the model or rebuilding\n' >&2
   exit 1
 fi
 

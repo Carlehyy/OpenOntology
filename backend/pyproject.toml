@@ -75,7 +75,7 @@ dependencies = [
 ]
 
 [project.optional-dependencies]
-# This is the agent runtime, not a model API client. It is opt-in for the pilot.
+# Agent runtime for the DSH execution engine.
 dsh = ["deepseek-harness-sdk==0.2.3a3", "deepseek-harness-runtime-bin==0.2.3a3"]
 
 [dependency-groups]

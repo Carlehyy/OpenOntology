@@ -153,11 +153,11 @@ def _host_header_hostname(host: str) -> str:
         return ""
 
 
-def _validate_host(headers: Headers) -> None:
-    """Host 允许清单：显式 CORS origin 的 hostname + loopback。
+def _validate_host(headers: Headers, *, internal_run_host: str | None = None) -> None:
+    """Host 允许清单：显式 CORS origin、loopback 和启用的内网 Run 地址。
 
-    仅结构校验挡不住 DNS rebinding；nginx ``$host`` 不带端口，按 hostname
-    匹配、不强制端口。
+    nginx ``$host`` 不带端口，公开入口按 hostname 匹配。内网地址按完整
+    Host 匹配，仅接受无 Origin 且携带运行凭据对的请求，随后仍校验凭据。
     """
     host = headers.get("host")
     if (
@@ -166,6 +166,14 @@ def _validate_host(headers: Headers) -> None:
         or any(ord(char) < 0x20 or ord(char) == 0x7F or char in " \t" for char in host)
     ):
         raise _EndpointError(400, "invalid_host", "Host 头无效")
+    if (
+        host == internal_run_host
+        and headers.getlist("host") == [host]
+        and headers.get("origin") is None
+        and headers.get(mcp_auth.RUN_HEADER)
+        and headers.get(mcp_auth.RUN_TOKEN_HEADER)
+    ):
+        return
     hostname = _host_header_hostname(host)
     if not hostname:
         raise _EndpointError(400, "invalid_host", "Host 头无效")
@@ -566,12 +574,13 @@ def _error_response(status: int, code: str, message: str, *, retry_after: int = 
 class McpEndpoint:
     """本体 MCP 端点的纯 ASGI 入口（Starlette Route 挂载，含 path_params）。
 
-    ``run_authorizer`` 是运行凭据校验回调，由组合根经 ``register_routes``
-    注入到本实例（不写模块级状态）；未注入时运行凭据恒拒绝。
+    组合根经 ``register_routes`` 注入运行凭据校验回调和可选内网 Host。
+    未注入回调时运行凭据恒拒绝。
     """
 
-    def __init__(self, run_authorizer=None) -> None:
+    def __init__(self, run_authorizer=None, *, internal_run_host: str | None = None) -> None:
         self._run_authorizer = run_authorizer
+        self._internal_run_host = internal_run_host if run_authorizer is not None else None
 
     async def __call__(self, scope, receive, send) -> None:
         if scope["type"] != "http":
@@ -579,7 +588,10 @@ class McpEndpoint:
         counting_receive = _counting_receive(receive)
         try:
             headers = Headers(scope=scope)
-            _validate_host(headers)
+            _validate_host(
+                headers,
+                internal_run_host=self._internal_run_host if scope["method"] == "POST" else None,
+            )
             _validate_origin(headers)
             _validate_content_length(headers)
             # 两种凭据互斥：出现任一运行凭据请求头就只按运行凭据解析，此时
@@ -658,13 +670,12 @@ class McpEndpoint:
             _current_request.reset(token)
 
 
-def register_routes(app, *, run_authorizer=None) -> None:
+def register_routes(app, *, run_authorizer=None, internal_run_host: str | None = None) -> None:
     """把 MCP 端点挂载为纯 ASGI 精确路由（含尾斜杠变体，不进 OpenAPI）。
 
-    ``run_authorizer``（运行凭据校验回调）只挂在本次创建的端点实例上，
-    不写模块级状态；各次注册互不影响。
+    运行凭据校验回调与内网 Host 按端点实例注入，各次注册互不影响。
     """
-    endpoint = McpEndpoint(run_authorizer=run_authorizer)
+    endpoint = McpEndpoint(run_authorizer=run_authorizer, internal_run_host=internal_run_host)
     for path in (
         f"/api/v2/formal/ontologies/{{ontology_id}}/{MCP_PATH_SUFFIX}",
         f"/api/v2/formal/ontologies/{{ontology_id}}/{MCP_PATH_SUFFIX}/",

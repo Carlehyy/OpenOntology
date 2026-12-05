@@ -561,6 +561,112 @@ jobs:
             -e ENVIRONMENT=test --entrypoint python "$replica_image" \
             -c 'import os; assert os.geteuid() == 10001; from app.data_channel.integrated import cdc_executor, replica_executor; print("non-root executor imports passed")'
 
+      # The default Compose deployment ships the DSH engine: backend and
+      # pipeline_executor both build with SUPER_ASSISTANT_DSH_BUILD=1 and read
+      # the same internal MCP origin. Resolve those facts from the Compose
+      # model itself (config --format json is parsed in-flight and only the
+      # origin and tmpfs list reach the log — the model interpolates the
+      # synthetic step credentials, which must stay unprinted), then reuse the
+      # images built above (--print only resolves tags; nothing is rebuilt)
+      # and prove inside each image that the locked 0.2.3a3 SDK packages are
+      # installed and dsh_runtime() accepts the resolved origin. The native
+      # runtime unpacks its node bindings into the per-Run work dir, so the
+      # executor image additionally gets the service's exact tmpfs mounts and
+      # a real SDK initialize on that mount (worker composition minus the MCP
+      # row, synthetic provider key, no network). ENVIRONMENT=test keeps the
+      # probes free of production configuration.
+      - name: DSH default runtime canary
+        env: *service-canary-env
+        run: |
+          set -Eeuo pipefail
+          dsh_facts="$(docker compose -f docker-compose.prod.yml config --format json \
+            | python3 -c 'import json, sys
+          config = json.load(sys.stdin)
+          services = config["services"]
+          facts = {name: (services[name]["build"]["args"]["SUPER_ASSISTANT_DSH_BUILD"],
+                          services[name]["environment"]["SUPER_ASSISTANT_DSH_MCP_ORIGIN"])
+                   for name in ("backend", "pipeline_executor")}
+          assert all(build == "1" for build, _ in facts.values()), facts
+          origins = {origin for _, origin in facts.values()}
+          assert origins == {"http://backend:8000"}, facts
+          executor = services["pipeline_executor"]
+          work_dir = executor["environment"]["SUPER_ASSISTANT_DSH_WORK_DIR"]
+          assert work_dir == "/run/openontology-dsh", work_dir
+          tmpfs = executor.get("tmpfs", [])
+          assert "/run/openontology-dsh:size=256m,nosuid,nodev,exec,mode=0700" in tmpfs, tmpfs
+          assert "/tmp:size=256m,nosuid,nodev" in tmpfs, tmpfs
+          assert not any("openontology-dsh" in entry for entry in services["backend"].get("tmpfs", []))
+          print(origins.pop())
+          print(work_dir)
+          print("\n".join(tmpfs))')"
+          dsh_origin="$(sed -n 1p <<<"$dsh_facts")"
+          dsh_work_dir="$(sed -n 2p <<<"$dsh_facts")"
+          executor_tmpfs_args=()
+          while IFS= read -r entry; do
+            executor_tmpfs_args+=(--tmpfs "$entry")
+          done < <(sed -n '3,$p' <<<"$dsh_facts")
+          dsh_canary() {
+            local service="$1"
+            local image
+            image="$(docker compose -f docker-compose.prod.yml build --print "$service" \
+              | python3 -c 'import json,sys; print(json.load(sys.stdin)["target"][sys.argv[1]]["tags"][0])' "$service")"
+            docker run --rm --network none --read-only --tmpfs /tmp:size=256m,nosuid,nodev \
+              -e ENVIRONMENT=test \
+              -e SUPER_ASSISTANT_DSH_MCP_ORIGIN="$dsh_origin" \
+              --entrypoint python "$image" -c 'from importlib.metadata import version
+          from app.super_assistant.engines import DSH_SDK_PROFILE, dsh_runtime
+          runtime = dsh_runtime()
+          assert runtime is not None, "dsh_runtime unavailable under the compose defaults"
+          assert runtime.sdk == DSH_SDK_PROFILE, runtime.sdk
+          assert runtime.mcp_origin == "http://backend:8000", runtime.mcp_origin
+          assert version("deepseek-harness-sdk") == "0.2.3a3"
+          assert version("deepseek-harness-runtime-bin") == "0.2.3a3"
+          print("dsh runtime ok:", runtime.sdk, runtime.mcp_origin)'
+          }
+          backend_canary="$(dsh_canary backend)"
+          executor_canary="$(dsh_canary pipeline_executor)"
+          printf '%s\n' "$backend_canary"
+          test "$backend_canary" = "$executor_canary"
+          executor_image="$(docker compose -f docker-compose.prod.yml build --print pipeline_executor \
+            | python3 -c 'import json,sys; print(json.load(sys.stdin)["target"][sys.argv[1]]["tags"][0])' pipeline_executor)"
+          docker run --rm --network none --read-only \
+            "${executor_tmpfs_args[@]}" \
+            -e ENVIRONMENT=test \
+            -e SUPER_ASSISTANT_DSH_WORK_DIR="$dsh_work_dir" \
+            --entrypoint python "$executor_image" -c 'import importlib.util, json, os, tempfile
+          from deepseek_harness import DeepSeekHarness, DeepSeekHarnessConfig
+          from deepseek_harness_runtime import resolve_bundled_launch_args
+          spec = importlib.util.spec_from_file_location("dsh_worker", "/app/app/super_assistant/dsh_worker.py")
+          worker = importlib.util.module_from_spec(spec)
+          spec.loader.exec_module(worker)
+          work = tempfile.mkdtemp(prefix="oo-dsh-", dir=os.environ["SUPER_ASSISTANT_DSH_WORK_DIR"])
+          home, workspace = os.path.join(work, "dsh-home"), os.path.join(work, "dsh-workspace")
+          overlay = os.path.join(work, "dsh-overlay.json")
+          os.umask(0o077)
+          os.makedirs(home, mode=0o700)
+          os.makedirs(workspace, mode=0o700)
+          rows = [{"id": row, "name": name, "disabled": True} for row, name in worker._DISABLED_ROWS.items()]
+          rows.append({"insert": [{
+              "id": "llm-pi-ai", "name": worker._INSERTED_ROWS["llm-pi-ai"],
+              "config": {"providers": {worker.PROVIDER: {
+                  "apiKeyEnv": worker.MODEL_KEY_ENV, "displayName": "OpenOntology",
+                  "api": "openai-completions", "baseURL": "https://synthetic.invalid/v1",
+                  "models": [{"id": "canary-model", "maxTokens": worker._MAX_OUTPUT_TOKENS}],
+              }}},
+          }]})
+          with open(overlay, "w") as handle:
+              json.dump(rows, handle)
+          os.environ.update({"HOME": work, "TMPDIR": work, "NO_COLOR": "1",
+                             "DSH_TELEMETRY_DISABLED": "1", worker.MODEL_KEY_ENV: "synthetic-canary-key"})
+          harness = DeepSeekHarness(DeepSeekHarnessConfig(
+              provider=worker.PROVIDER, model="canary-model", cwd="/", runtime_cwd=workspace,
+              dsh_bin=resolve_bundled_launch_args()[0], profile=worker.SDK_PROFILE,
+              patches=(overlay,), dsh_home=home,
+              initialize_timeout_seconds=45, shutdown_timeout_seconds=1, approval_requests=True))
+          harness.start()
+          harness.close()
+          print("native dsh runtime initialized on the compose exec mount:", work)'
+
       - name: WeKnora isolated service and native MCP canary
         env: *service-canary-env
         run: |

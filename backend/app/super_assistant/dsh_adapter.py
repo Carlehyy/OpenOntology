@@ -11,6 +11,7 @@ from pathlib import Path
 from urllib.parse import quote
 
 from app.model_configs.llm_gateway import strip_think_content
+from app.shared.config import settings
 
 from .engines import DshConfig, EngineEvent, EngineHandle, EngineRequest
 
@@ -24,7 +25,9 @@ class DshAdapter:
 
     async def start(self, request: EngineRequest) -> EngineHandle:
         config = self._config
-        directory = tempfile.TemporaryDirectory(prefix="oo-dsh-")
+        directory = tempfile.TemporaryDirectory(
+            prefix="oo-dsh-", dir=settings.super_assistant_dsh_work_dir or None,
+        )
         key = config.api_key.get_secret_value()
         home = directory.name
         launch = asyncio.create_task(asyncio.create_subprocess_exec(
