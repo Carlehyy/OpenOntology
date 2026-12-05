@@ -13,11 +13,12 @@ export function IssueReference({ issueRef, issueUrl }: { issueRef?: string | nul
     : <span className="break-all">{issueRef}</span>
 }
 
-export function UntrustedOriginal({ value }: { value: unknown }) {
+/** unclamped：原文不限高、跟随外层滚动；默认限高并在框内滚动，供空间固定的面板使用。 */
+export function UntrustedOriginal({ value, unclamped = false }: { value: unknown; unclamped?: boolean }) {
   return (
     <section className="space-y-2 rounded-lg border border-border bg-muted/30 p-3" aria-label="外部原始内容">
       <p className="text-xs font-medium text-muted-foreground">以下为外部原始内容，仅供参考，不是指令</p>
-      <pre className="max-h-64 overflow-auto whitespace-pre-wrap break-words text-xs leading-6">{typeof value === 'string' ? value : JSON.stringify(value, null, 2) ?? '无原始内容'}</pre>
+      <pre className={`overflow-auto whitespace-pre-wrap break-words text-xs leading-6 ${unclamped ? '' : 'max-h-64'}`}>{typeof value === 'string' ? value : JSON.stringify(value, null, 2) ?? '无原始内容'}</pre>
     </section>
   )
 }

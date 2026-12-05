@@ -89,14 +89,15 @@ async function confirmLocalClosure(page: Page, trigger: Locator) {
   await confirm.click()
 }
 /**
- * 打开「关闭本地事项」确认框但先不确认：确认框打开期间弹窗不再刷新详情，
+ * 打开「关闭此事项」确认框但先不确认：确认框打开期间弹窗不再刷新详情，
  * 测试可以在这个窗口里制造服务端版本漂移，再让 UI 提交它手里的旧版本。
  */
 async function openLocalClosureConfirmation(page: Page, trigger: Locator) {
   await hit(trigger)
   await trigger.click()
-  const confirmation = page.getByRole('dialog', { name: '关闭本地事项？', exact: true })
-  await expect(confirmation).toContainText('此操作不代表关联任务已完成')
+  const confirmation = page.getByRole('dialog', { name: '关闭此事项？', exact: true })
+  await expect(confirmation).toContainText('无法在这里恢复')
+  await expect(confirmation).toContainText('这不代表关联任务已完成')
   return confirmation
 }
 /** 应用内提示（sonner）：真实页面的回执只出现在提示条上 */
@@ -191,7 +192,7 @@ for (const role of ['admin', 'editor', 'viewer', 'custom'] as const) {
       const detailResponse = page.waitForResponse(response => new URL(response.url()).pathname === `${base}/decision-items/${decisionId}` && response.request().method() === 'GET')
       await page.reload({ waitUntil: 'domcontentloaded' })
       expect((await detailResponse).status()).toBe(role === 'admin' ? 200 : 404)
-      await expect(decisions.getByRole('heading', { name: /^待办事项/ })).toBeVisible()
+      await expect(decisions.getByRole('heading', { name: /^待决策/ })).toBeVisible()
       if (role === 'admin') {
         await expect(decisions.getByTestId(`decision-item-${decisionId}`)).toBeVisible()
         await expect(decisions.getByRole('region', { name: '待决定问题' })).toBeVisible()
@@ -201,7 +202,7 @@ for (const role of ['admin', 'editor', 'viewer', 'custom'] as const) {
         await expect(decisions.getByTestId(`decision-item-${decisionId}`)).toHaveCount(0)
       }
       await page.goto('/#/super-assistant?decisions=1')
-      await expect(decisions.getByRole('heading', { name: /^待办事项/ })).toBeVisible()
+      await expect(decisions.getByRole('heading', { name: /^待决策/ })).toBeVisible()
       // ruleRouting 只认 1：0 等其它取值不打开弹窗（工作台本身正常可用）
       await page.goto('/#/super-assistant?ruleRouting=0')
       await page.reload({ waitUntil: 'domcontentloaded' })
@@ -434,7 +435,7 @@ test('AutoLoop 隔离栈：永久决策详情、服务端未完成计数与深�
   expect(new URL((await listRequest).url()).searchParams.get('status')).toBe('open')
   expect(await openDecisionIds(request, token)).toContain(item.id)
   // 标题带服务端待办计数，计数只统计仍需要用户决定的事项
-  const heading = dialog.getByRole('heading', { name: '待办事项' })
+  const heading = dialog.getByRole('heading', { name: '待决策' })
   await expect(heading).toBeVisible()
   await refreshAlerts(page)
   const summary = await api<DecisionSummary>(request, token, 'GET', `${base}/decision-items/summary`)
@@ -454,7 +455,7 @@ test('AutoLoop 隔离栈：永久决策详情、服务端未完成计数与深�
   await expect(dialog.getByRole('heading', { name: item.title, exact: true })).toBeVisible()
 })
 
-test('AutoLoop 隔离栈：已人工处理只关闭本地事项，零连接器调用', async ({ page, request }) => {
+test('AutoLoop 隔离栈：已人工处理只关闭此事项，零连接器调用', async ({ page, request }) => {
   const fixture = manifest()
   test.skip(!fixture.decisionItems?.markHandled, 'VU mark-handled decision fixture is absent')
   const token = await login(page)
@@ -467,7 +468,7 @@ test('AutoLoop 隔离栈：已人工处理只关闭本地事项，零连接器�
   const dialog = page.getByRole('dialog', { name: '决策事项', exact: true })
   await expect(dialog.getByRole('heading', { name: item.title, exact: true })).toBeVisible()
   const submit = page.waitForRequest(request => new URL(request.url()).pathname === `${base}/decision-items/${item.id}/mark-handled` && request.method() === 'POST')
-  const button = dialog.getByRole('button', { name: '关闭本地事项', exact: true })
+  const button = dialog.getByRole('button', { name: '关闭此事项', exact: true })
   await confirmLocalClosure(page, button)
   const mutation = (await submit).postDataJSON() as { expectedContentVersion: number; idempotencyKey: string; optionId?: string; freeText?: string }
   expect(mutation.expectedContentVersion).toBe(item.contentVersion)
@@ -475,7 +476,7 @@ test('AutoLoop 隔离栈：已人工处理只关闭本地事项，零连接器�
   expect(mutation.optionId).toBeUndefined()
   expect(mutation.freeText).toBeUndefined()
   // 关闭成功：页面给出回执，事项离开待办，地址栏回到待办视图
-  await expect(toasts(page, '已关闭本地事项').first()).toBeVisible()
+  await expect(toasts(page, '已关闭此事项').first()).toBeVisible()
   await expect.poll(async () => (await api<DecisionItem>(request, token, 'GET', `${base}/decision-items/${item.id}`)).status).toBe('handled')
   await expect(page).toHaveURL(/decisions=1/)
   await expect(page).not.toHaveURL(/decision=/)
@@ -485,7 +486,7 @@ test('AutoLoop 隔离栈：已人工处理只关闭本地事项，零连接器�
   await page.goto(`/#/super-assistant?decision=${item.id}`)
   await expect(dialog.getByText('此事项已无需你决定。', { exact: true })).toBeVisible()
   await expect(dialog.getByRole('button', { name: '提交决定', exact: true })).toHaveCount(0)
-  await expect(dialog.getByRole('button', { name: '关闭本地事项', exact: true })).toHaveCount(0)
+  await expect(dialog.getByRole('button', { name: '关闭此事项', exact: true })).toHaveCount(0)
   const after = await connectorLog(request)
   expect(after.requests.slice(before.count), 'mark-handled must not call the connector, including read/re-entry').toEqual([])
 })
@@ -506,7 +507,7 @@ test('AutoLoop 隔离栈：stale-open 人工关闭412不取消先赢决定，显
   await expect(dialog.getByRole('heading', { name: original.title, exact: true })).toBeVisible()
   const rejected = page.waitForResponse(response => new URL(response.url()).pathname === `${path}/mark-handled` && response.request().method() === 'POST')
   // 确认框打开期间弹窗不再刷新详情：此刻制造服务端版本漂移，UI 提交的仍是旧版本
-  const confirmation = await openLocalClosureConfirmation(page, dialog.getByRole('button', { name: '关闭本地事项', exact: true }))
+  const confirmation = await openLocalClosureConfirmation(page, dialog.getByRole('button', { name: '关闭此事项', exact: true }))
   const decide = await request.post(`${API}${path}/decide`, { headers, data: { expectedContentVersion: original.contentVersion, idempotencyKey: randomUUID(), freeText: 'isolated queue cancellation proof' } })
   expect(decide.status()).toBe(202)
   const queued = unwrap<DecisionItem>(await decide.json())
@@ -532,7 +533,7 @@ test('AutoLoop 隔离栈：stale-open 人工关闭412不取消先赢决定，显
   // 竞态把事项带离待办：弹窗只解释旧链接已失效，不再给出任何变更入口
   await expect(dialog.getByText('此事项已无需你决定。', { exact: true })).toBeVisible()
   await expect(dialog.getByRole('button', { name: '提交决定', exact: true })).toHaveCount(0)
-  await expect(dialog.getByRole('button', { name: '关闭本地事项', exact: true })).toHaveCount(0)
+  await expect(dialog.getByRole('button', { name: '关闭此事项', exact: true })).toHaveCount(0)
   expect(await openDecisionIds(request, token)).not.toContain(original.id)
   // 显式重确认才关闭：UI 已不再暴露该入口，改由直连 API 完成并核对幂等语义
   const acceptedBody = { expectedContentVersion: queued.contentVersion, idempotencyKey: randomUUID() }
@@ -618,7 +619,7 @@ test('AutoLoop 隔离栈：writeback_failed 含 confirmed/unknown 步骤时旧�
   // 回写失败的事项已不需要用户决定：待办里不再出现，弹窗也不暴露变更入口与动作步骤
   await expect(dialog.getByText('此事项已无需你决定。', { exact: true })).toBeVisible()
   await expect(dialog.getByRole('button', { name: '提交决定', exact: true })).toHaveCount(0)
-  await expect(dialog.getByRole('button', { name: '关闭本地事项', exact: true })).toHaveCount(0)
+  await expect(dialog.getByRole('button', { name: '关闭此事项', exact: true })).toHaveCount(0)
   await expect(dialog.getByRole('region', { name: '动作步骤' })).toHaveCount(0)
   await expect(dialog.getByRole('region', { name: '处理历史' })).toHaveCount(0)
   expect(await openDecisionIds(request, token)).not.toContain(original.id)
@@ -650,7 +651,7 @@ test('AutoLoop 隔离栈：提交决定按来源分流，保留真实写回步�
   const dialog = page.getByRole('dialog', { name: '决策事项', exact: true })
   await expect(dialog.getByRole('heading', { name: item.title, exact: true })).toBeVisible()
   const freeText = `isolated-choice-${randomUUID()}`
-  await dialog.getByLabel(item.options.length ? '补充答复' : '你的答复', { exact: true }).fill(freeText)
+  await dialog.getByLabel(item.options.length ? '其他答复（可选）' : '你的答复', { exact: true }).fill(freeText)
   const submission = page.waitForRequest(request => new URL(request.url()).pathname === `${base}/decision-items/${item.id}/decide` && request.method() === 'POST')
   const button = dialog.getByRole('button', { name: '提交决定', exact: true })
   await hit(button)
@@ -660,7 +661,7 @@ test('AutoLoop 隔离栈：提交决定按来源分流，保留真实写回步�
   expect(payload.freeText).toBe(freeText)
   expect(payload.idempotencyKey).toMatch(/^[0-9a-f-]{36}$/i)
   // 决定被接受：页面给出回执，事项离开待办，地址栏回到待办视图
-  await expect(toasts(page, '已收到你的决定').first()).toBeVisible()
+  await expect(toasts(page, '已提交决定').first()).toBeVisible()
   await expect(page).toHaveURL(/decisions=1/)
   await expect(page).not.toHaveURL(/decision=/)
   await expect(dialog.getByTestId(`decision-item-${item.id}`)).toHaveCount(0)
@@ -689,7 +690,7 @@ test('AutoLoop 隔离栈：提交决定按来源分流，保留真实写回步�
   expect(current.writebackSteps.length).toBeGreaterThan(0)
   // 写回步骤只由服务端事实呈现：弹窗不再展示动作步骤，事项也已离开待办
   await page.reload()
-  await expect(dialog.getByRole('heading', { name: '待办事项' })).toBeVisible()
+  await expect(dialog.getByRole('heading', { name: '待决策' })).toBeVisible()
   await expect(dialog.getByTestId(`decision-item-${item.id}`)).toHaveCount(0)
   await expect(dialog.getByRole('region', { name: '动作步骤' })).toHaveCount(0)
   expect(await openDecisionIds(request, token)).not.toContain(item.id)

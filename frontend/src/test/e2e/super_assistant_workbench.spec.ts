@@ -1553,9 +1553,11 @@ const centerX = (control: Locator) => control.evaluate(element => { const box = 
 
 async function confirmDecisionClosure(page: Page) {
   const dialog = page.getByRole('dialog', { name: '决策事项', exact: true })
-  await dialog.getByRole('button', { name: '关闭本地事项', exact: true }).click()
-  const confirmation = page.getByRole('dialog', { name: '关闭本地事项？', exact: true })
-  await expect(confirmation).toContainText('此操作不代表关联任务已完成')
+  await dialog.getByRole('button', { name: '关闭此事项', exact: true }).click()
+  const confirmation = page.getByRole('dialog', { name: '关闭此事项？', exact: true })
+  // 关闭不可恢复：确认框必须如实说明后果，并交代这不等于关联任务已完成
+  await expect(confirmation).toContainText('无法在这里恢复')
+  await expect(confirmation).toContainText('这不代表关联任务已完成')
   const confirm = confirmation.getByRole('button', { name: '确认关闭', exact: true })
   await expect.poll(() => confirm.evaluate(element => {
     const box = element.getBoundingClientRect()
@@ -2240,16 +2242,18 @@ test('AutoLoop 模拟：流水筛选游标、外部原文、可信链接与事�
   await expect(page).toHaveURL(/decision=event-decision/)
   await page.reload()
   await expect(decisions.getByRole('heading', { name: '决策 event-decision', exact: true })).toBeVisible()
+  // 关联事件合并为一个「查看来源通知」链接，指向来源事件（eventIds[0]）；
+  // 标题懒加载后跟在链接后，UUID 不再直接暴露
+  await expect(decisions.getByRole('button', { name: /^查看事件/ })).toHaveCount(0)
+  await expect(decisions.getByText('通知事件 20', { exact: true })).toBeVisible()
+  await decisions.getByRole('button', { name: '查看来源通知', exact: true }).click()
+  await expect(dialog.getByRole('heading', { name: '通知事件 20' })).toBeVisible()
+  await expect(page).toHaveURL(/autoloopEvent=event-new/)
   // 无回执事件回落审计详情：保留去重标识与序号展示，原文不折叠
-  await decisions.getByRole('button', { name: '查看事件 event-audit', exact: true }).click()
+  await page.goto('/#/super-assistant?autoloopEvent=event-audit')
   await expect(dialog.getByText('event-audit / 18', { exact: true })).toBeVisible()
   await expect(dialog.getByText('fixture-dedup', { exact: true })).toBeVisible()
   await expect(dialog.getByRole('region', { name: '外部原始内容' }).locator('pre')).toHaveText('<script>window.__autoloopRawExecuted=true</script>')
-  await dialog.getByRole('button', { name: '查看决策事项', exact: true }).click()
-  await expect(decisions.getByRole('heading', { name: '决策 event-decision', exact: true })).toBeVisible()
-  await decisions.getByRole('button', { name: '查看事件 event-new', exact: true }).click()
-  await expect(dialog.getByRole('heading', { name: '通知事件 20', exact: true })).toBeVisible()
-  await expect(page).toHaveURL(/autoloopEvent=event-new/)
 })
 
 test('规则路由四区：默认事件流水，标签精确有序且切换互斥', async ({ page }) => {
@@ -3046,19 +3050,31 @@ test('AutoLoop 模拟：仅显示待决策、按优先级排序，提交或关�
   await expect(cards.nth(0)).toContainText('决策 high-old')
   await expect(cards.nth(1)).toContainText('决策 high-new')
   await expect(cards.nth(2)).toContainText('决策 low')
+  // 列表项用等待时长代替绝对时间；优先级只给高优先级加标识
+  await expect(cards.nth(0)).toContainText(/已等待 \d+ 天/)
+  await expect(cards.nth(0)).toContainText('高优先级')
+  await expect(cards.nth(2)).not.toContainText('优先级')
   await cards.first().click()
   await expect(dialog.getByRole('heading', { name: '待你决定', exact: true })).toBeVisible()
-  await expect(dialog.getByRole('textbox', { name: '补充答复' })).toBeVisible()
+  const reply = dialog.getByRole('textbox', { name: '其他答复（可选）', exact: true })
+  await expect(reply).toBeVisible()
   await expect(dialog.getByText('推荐', { exact: true })).toHaveCount(0)
+  // 底栏如实说明将提交什么：未选、只选方案、文字替代方案三种状态
+  await expect(dialog.getByText('请选择一个方案，或写下答复', { exact: true })).toBeVisible()
   await dialog.getByRole('radio', { name: '继续当前方案', exact: true }).check()
-  await dialog.getByRole('textbox', { name: '补充答复' }).fill('确认继续，保留对账')
+  await expect(dialog.getByText('将提交：继续当前方案', { exact: true })).toBeVisible()
+  await reply.fill('确认继续，保留对账')
+  await expect(dialog.getByText('将提交：你的答复（替代所选方案）', { exact: true })).toBeVisible()
+  await expect(dialog.getByText('提交的是这段文字，不会带上已选的「继续当前方案」。', { exact: true })).toBeVisible()
   await dialog.getByRole('button', { name: '提交决定', exact: true }).click()
-  await expect(page.getByText('已收到你的决定', { exact: true })).toBeVisible()
+  // 提交结果写明提交的内容，而不是系统口吻的「已收到」
+  await expect(page.getByText('已提交决定', { exact: true })).toBeVisible()
+  await expect(page.locator('[data-sonner-toast]').filter({ hasText: '确认继续，保留对账' })).toHaveCount(1)
   await expect(page).toHaveURL(/decisions=1/)
   await expect(cards).toHaveCount(2)
   await expect(cards.filter({ hasText: '决策 high-old' })).toHaveCount(0)
-  const heading = dialog.getByRole('heading', { name: /^待办事项/ })
-  await expect(heading).toHaveText(/待办事项\s*2/)
+  const heading = dialog.getByRole('heading', { name: /^待决策/ })
+  await expect(heading).toHaveText(/待决策\s*2/)
   await expect(heading).toBeFocused()
   await expect(dialog.getByRole('tablist')).toHaveCount(0)
   await expect(dialog.getByText(/需关注|处理记录/)).toHaveCount(0)
@@ -3069,10 +3085,10 @@ test('AutoLoop 模拟：仅显示待决策、按优先级排序，提交或关�
 
   await cards.filter({ hasText: '决策 high-new' }).click()
   await confirmDecisionClosure(page)
-  await expect(page.getByText('已关闭本地事项', { exact: true })).toBeVisible()
+  await expect(page.getByText('已关闭此事项', { exact: true })).toBeVisible()
   await expect(cards).toHaveCount(1)
   await expect(cards.first()).toContainText('决策 low')
-  await expect(heading).toHaveText(/待办事项\s*1/)
+  await expect(heading).toHaveText(/待决策\s*1/)
   await expect(page.getByRole('dialog')).toHaveCount(1)
   expect(api.calls.filter(call => call.path.endsWith('/mark-handled'))).toHaveLength(1)
   const handled = api.calls.find(call => call.path.endsWith('/mark-handled'))!
@@ -3083,7 +3099,7 @@ test('AutoLoop 模拟：仅显示待决策、按优先级排序，提交或关�
   await confirmDecisionClosure(page)
   await expect(cards).toHaveCount(0)
   await expect(dialog.getByText('当前没有需要你决定的事项。', { exact: true })).toBeVisible()
-  await expect(heading).toHaveText(/待办事项\s*0/)
+  await expect(heading).toHaveText(/待决策\s*0/)
   expect(new Set(api.decisionQueries.map(query => query.get('status')))).toEqual(new Set(['open']))
 })
 
@@ -3099,7 +3115,8 @@ for (const viewport of [{ width: 1280, height: 720 }, { width: 390, height: 844 
     await page.goto('/#/super-assistant?decision=layout')
     const dialog = page.getByRole('dialog', { name: '决策事项', exact: true })
     const submit = dialog.getByRole('button', { name: '提交决定', exact: true })
-    await expect(dialog.getByRole('radio', { name: '继续当前方案（推荐）', exact: true })).toBeInViewport()
+    // 方案须完整落在视口内：默认的 toBeInViewport() 只要 1px 相交就算通过
+    await expect(dialog.getByRole('radio', { name: '继续当前方案（推荐）', exact: true })).toBeInViewport({ ratio: 1 })
     await expect(dialog.getByText('推荐', { exact: true })).toHaveCount(0)
     await expect(dialog.getByRole('region', { name: '外部原始内容' })).toHaveCount(0)
     await expect(submit).toBeInViewport()
@@ -3108,16 +3125,16 @@ for (const viewport of [{ width: 1280, height: 720 }, { width: 390, height: 844 
       const top = document.elementFromPoint(box.left + box.width / 2, box.top + box.height / 2)
       return !!top && element.contains(top)
     })
-    const reply = dialog.getByRole('textbox', { name: '补充答复', exact: true })
+    const reply = dialog.getByRole('textbox', { name: '其他答复（可选）', exact: true })
     await reply.fill('请保留此答复')
     await expect(submit).toBeEnabled()
     await expect.poll(pointerHits).toBe(true)
-    const close = dialog.getByRole('button', { name: '关闭本地事项', exact: true })
+    const close = dialog.getByRole('button', { name: '关闭此事项', exact: true })
     await close.click()
-    const confirmation = page.getByRole('dialog', { name: '关闭本地事项？', exact: true })
+    const confirmation = page.getByRole('dialog', { name: '关闭此事项？', exact: true })
     await expect(confirmation.getByRole('button', { name: '取消', exact: true })).toBeFocused()
     await expect.poll(() => confirmation.evaluate(element => getComputedStyle(element).opacity)).toBe('1')
-    await expect(confirmation).toContainText('此操作不代表关联任务已完成')
+    await expect(confirmation).toContainText('无法在这里恢复')
     expect(api.calls).toHaveLength(0)
     await confirmation.getByRole('button', { name: '取消', exact: true }).click()
     await expect(close).toBeFocused()
@@ -3144,12 +3161,209 @@ for (const viewport of [{ width: 1280, height: 720 }, { width: 390, height: 844 
     await dialog.getByTestId('decision-detail-scroll').evaluate(element => { element.scrollTop = element.scrollHeight })
     await expect(submit).toBeInViewport()
     await expect.poll(pointerHits).toBe(true)
-    await dialog.getByText('参考资料 / 技术详情', { exact: true }).click()
-    await expect(dialog.getByRole('region', { name: '外部原始内容' })).toContainText('仅供参考的长原文')
+    await dialog.getByText('原始内容', { exact: true }).click()
+    const original = dialog.getByRole('region', { name: '外部原始内容' })
+    await expect(original).toContainText('仅供参考的长原文')
+    // 原文不再限高：跟随外层滚动，而不是在框内再滚一次
+    expect(await original.locator('pre').evaluate(element => getComputedStyle(element).maxHeight)).toBe('none')
   })
 }
 
-test('AutoLoop 模拟：静默轮询保留答复、焦点和提交资格，版本变化提示重读', async ({ page }) => {
+// 真实长度的事项：背景 400 字以上、问题 200 字以上、三个各 60 字以上的方案。
+// 上面的「首屏决策」用例夹具很短，发现不了方案被挤出首屏的问题。
+const longDecision = (id: string): DecisionItem => decisionFixture(id, {
+  title: '选择线上验证「登记成功 201」的验收方式',
+  factsSummary: '修复已部署，但公网唯一的 MySQL 源连接只发现一张已被登记的表，走不到被修复的「登记成功 201」代码路径，因此需要人工选择验收方式。'.repeat(7),
+  question: '修复已上线但缺少可新登记的源表，导致「登记成功 201」路径无法线上验证，请选择本次验收方式：是在公网源新建一张带主键的探针表并由助手用内置浏览器登记验证，还是提供一组服务器可达的 MySQL/PostgreSQL 源凭据用于完整走通登记成功路径，或者直接以修复前后各一次请求的真实 A/B 结果作为验收证据，不再新增任何公网变更。请结合当前风险与可用的环境条件作出选择，所选方式将作为本次修复的最终验收结论；如需补充说明，可在下方填写。',
+  options: [
+    { id: 'evidence', label: '以现有证据验收：采用真实 PostgreSQL 16 + 生产会话配置的 A/B 结果（修复前 500、修复后 201），不再新增公网变更' },
+    { id: 'probe', label: '在公网 MySQL 源新建一张带主键的探针表（如 e2e_probe），由助手用内置浏览器登记验证，验证完成后立即清理这张探针表' },
+    { id: 'credentials', label: '提供一组服务器可达的 MySQL/PostgreSQL 源凭据，用于完整走通「登记成功 201」这条代码路径，并逐一核对接口返回结果' },
+  ],
+  recommendedOptionId: 'evidence',
+})
+
+for (const viewport of [{ width: 1366, height: 768 }, { width: 1280, height: 720 }]) {
+  test(`AutoLoop 模拟：${viewport.width}px 真实长度的事项首屏即可选择方案，背景截断可展开`, async ({ page }) => {
+    await seedAuth(page)
+    await mockApis(page)
+    const item = longDecision('long')
+    expect(item.factsSummary.length).toBeGreaterThanOrEqual(400)
+    expect(item.question.length).toBeGreaterThanOrEqual(200)
+    expect(item.options.every(option => option.label.length >= 60)).toBe(true)
+    await mockAutoLoop(page, { decisions: [item] })
+    await page.setViewportSize(viewport)
+    await page.goto('/#/super-assistant?decision=long')
+    const dialog = page.getByRole('dialog', { name: '决策事项', exact: true })
+    // 推荐是醒目的徽章，固定在方案行首，不随正文折行漂移
+    const recommended = dialog.getByRole('radio', { name: /^助手推荐/ })
+    await expect(recommended).toHaveCount(1)
+    // 首个方案完整落在视口内且可点击，而不是只有 1px 相交
+    await expect(recommended).toBeInViewport({ ratio: 1 })
+    await expect.poll(() => receivesPointer(recommended)).toBe(true)
+    // 方案排在背景之前；背景默认露出三行，可展开
+    const question = dialog.getByRole('region', { name: '待决定问题' })
+    const background = dialog.getByRole('region', { name: '背景与详情' })
+    expect((await question.boundingBox())!.y).toBeLessThan((await background.boundingBox())!.y)
+    await background.getByRole('button', { name: '展开', exact: true }).click()
+    await expect(background.getByRole('button', { name: '收起', exact: true })).toBeVisible()
+  })
+}
+
+test('AutoLoop 模拟：待办恰好一项时自动进入并把焦点放到详情区，多项时保留总览', async ({ page }) => {
+  await seedAuth(page)
+  await mockApis(page)
+  const api = await mockAutoLoop(page, { decisions: [decisionFixture('solo')] })
+  await page.goto('/#/super-assistant')
+  let menu = await openChatActionsMenu(page)
+  await menu.locator('[data-ctx-item="decisions"]').click()
+  const dialog = page.getByRole('dialog', { name: '决策事项', exact: true })
+  // 单项：不必再点一次，直接进入详情；地址栏随之可回溯
+  await expect(dialog.getByRole('heading', { name: '决策 solo', exact: true })).toBeVisible()
+  await expect(page).toHaveURL(/decision=solo/)
+  // 初始焦点离开刷新按钮，落在详情区
+  await expect(dialog.getByTestId('decision-detail-scroll')).toBeFocused()
+  await expect(dialog.getByRole('button', { name: '刷新决策事项', exact: true })).not.toBeFocused()
+  expect(api.calls).toHaveLength(0)
+
+  // 多项：桌面端保留总览；右栏空态给出下一步，而不是一行「未选择事项」
+  api.decisions.push(decisionFixture('second'))
+  await page.keyboard.press('Escape')
+  await expect(dialog).toHaveCount(0)
+  menu = await openChatActionsMenu(page)
+  await menu.locator('[data-ctx-item="decisions"]').click()
+  await expect(dialog.getByRole('heading', { name: /^待决策/ })).toHaveText(/待决策\s*2/)
+  await expect(page).toHaveURL(/decisions=1/)
+  await expect(dialog.getByRole('heading', { name: '选择一个事项', exact: true })).toBeVisible()
+  await expect(dialog.getByRole('button', { name: '刷新决策事项', exact: true })).not.toBeFocused()
+  await dialog.getByRole('button', { name: '处理最紧急的事项', exact: true }).click()
+  // 同优先级、同创建时间按 id 稳定排序：second 排在 solo 之前
+  await expect(page).toHaveURL(/decision=second/)
+})
+
+test('AutoLoop 模拟：有未提交内容时三条关闭路径都先确认，确认前不写入', async ({ page }) => {
+  await seedAuth(page)
+  await mockApis(page)
+  const api = await mockAutoLoop(page, { decisions: [decisionFixture('draft')] })
+  await page.goto('/#/super-assistant?decision=draft')
+  // 嵌套确认框打开期间，外层弹窗被标为 aria-hidden（读屏只读最上层）；这里要在外层仍可见时继续断言草稿
+  const dialog = page.getByRole('dialog', { name: '决策事项', exact: true, includeHidden: true })
+  await dialog.getByRole('radio', { name: '继续当前方案', exact: true }).check()
+  const reply = dialog.getByRole('textbox', { name: '其他答复（可选）', exact: true })
+  await reply.fill('先按方案二执行')
+  const confirmation = page.getByRole('dialog', { name: '还有未提交的决定', exact: true })
+  const keepEditing = confirmation.getByRole('button', { name: '继续编辑', exact: true })
+
+  // Esc：先确认；初始焦点在「继续编辑」，避免误按回车就丢稿
+  await page.keyboard.press('Escape')
+  await expect(confirmation).toContainText('关闭后，刚才的选择和答复不会保存。')
+  await expect(keepEditing).toBeFocused()
+  await expect(dialog).toBeVisible()
+  // 再按 Esc 只关确认框：草稿与焦点都回到原处
+  await page.keyboard.press('Escape')
+  await expect(confirmation).toHaveCount(0)
+  await expect(reply).toBeFocused()
+  await expect(reply).toHaveValue('先按方案二执行')
+  await expect(dialog.getByRole('radio', { name: '继续当前方案', exact: true })).toBeChecked()
+
+  // 遮罩：同样先确认；「继续编辑」保留草稿
+  await page.mouse.click(5, 300)
+  await expect(confirmation).toBeVisible()
+  await keepEditing.click()
+  await expect(confirmation).toHaveCount(0)
+  await expect(reply).toHaveValue('先按方案二执行')
+
+  // 右上角关闭：点了「放弃并关闭」才真正关闭
+  await dialog.getByRole('button', { name: '关闭', exact: true }).click()
+  await expect(confirmation).toBeVisible()
+  expect(api.calls).toHaveLength(0)
+  await confirmation.getByRole('button', { name: '放弃并关闭', exact: true }).click()
+  await expect(confirmation).toHaveCount(0)
+  await expect(dialog).toHaveCount(0)
+  expect(api.calls).toHaveLength(0)
+})
+
+test('AutoLoop 模拟：手动刷新期间按钮转圈并声明忙碌，请求返回后恢复', async ({ page }) => {
+  await seedAuth(page)
+  await mockApis(page)
+  await mockAutoLoop(page, { decisions: [decisionFixture('refresh')] })
+  let release = () => {}
+  const waiting = new Promise<void>(resolve => { release = resolve })
+  let delayed = false
+  await page.route(/\/autoloop\/decision-items\?/, async route => {
+    if (delayed) await waiting
+    await route.fallback()
+  })
+  await page.goto('/#/super-assistant?decision=refresh')
+  const dialog = page.getByRole('dialog', { name: '决策事项', exact: true })
+  const refresh = dialog.getByRole('button', { name: '刷新决策事项', exact: true })
+  await expect(dialog.getByRole('heading', { name: '决策 refresh', exact: true })).toBeVisible()
+  delayed = true
+  await refresh.click()
+  await expect(refresh).toHaveAttribute('aria-busy', 'true')
+  await expect(refresh.locator('svg')).toHaveClass(/animate-spin/)
+  release()
+  await expect(refresh).not.toHaveAttribute('aria-busy', 'true')
+  await expect(refresh.locator('svg')).not.toHaveClass(/animate-spin/)
+})
+
+test('AutoLoop 模拟：静默轮询发现内容更新时保留草稿，所选方案被移除时才作废该选择', async ({ page }) => {
+  await seedAuth(page)
+  await mockApis(page)
+  const api = await mockAutoLoop(page, { decisions: [decisionFixture('polling-options')] })
+  await page.clock.install()
+  await page.goto('/#/super-assistant?decision=polling-options')
+  const dialog = page.getByRole('dialog', { name: '决策事项', exact: true })
+  const kept = dialog.getByRole('radio', { name: '继续当前方案', exact: true })
+  const reply = dialog.getByRole('textbox', { name: '其他答复（可选）', exact: true })
+  await kept.check()
+  await reply.fill('保留这份补充')
+  // 方案仍在：选择与文字都保留，只在固定的操作栏提示确认
+  api.decisions[0] = { ...api.decisions[0], contentVersion: 3, question: '补充新的决定信息', updatedAt: '2026-11-14T08:03:00Z' }
+  await page.clock.fastForward(10000)
+  await expect(dialog.getByRole('region', { name: '待决定问题' })).toContainText('补充新的决定信息')
+  await expect(kept).toBeChecked()
+  await expect(reply).toHaveValue('保留这份补充')
+  await expect(dialog.getByRole('status')).toContainText('事项内容已更新，请确认你的答复仍然适用')
+  // 用户改过草稿后提示退场
+  await reply.fill('保留这份补充。')
+  await expect(dialog.getByRole('status')).toHaveCount(0)
+  // 所选方案被移除：选择作废并说明原因，文字答复仍可提交
+  api.decisions[0] = { ...api.decisions[0], contentVersion: 4, options: [{ id: 'revise', label: '修改方案' }], updatedAt: '2026-11-14T08:04:00Z' }
+  await page.clock.fastForward(10000)
+  await expect(dialog.getByRole('radio', { name: '继续当前方案', exact: true })).toHaveCount(0)
+  await expect(dialog.getByRole('radio', { name: '修改方案', exact: true })).not.toBeChecked()
+  await expect(reply).toHaveValue('保留这份补充。')
+  await expect(dialog.getByRole('status')).toContainText('之前选择的方案已不存在，请重新选择')
+  await expect(dialog.getByRole('button', { name: '提交决定', exact: true })).toBeEnabled()
+  expect(api.calls).toHaveLength(0)
+})
+
+test('AutoLoop 模拟：深色主题下选中项里的高优先级徽章保持可读', async ({ page }) => {
+  await seedAuth(page, 'admin', undefined, 'dark')
+  await mockApis(page)
+  await mockAutoLoop(page, { decisions: [decisionFixture('dark-badge')] })
+  await page.goto('/#/super-assistant?decision=dark-badge')
+  const dialog = page.getByRole('dialog', { name: '决策事项', exact: true })
+  const badge = dialog.getByRole('region', { name: '事项列表' }).getByText('高优先级', { exact: true })
+  await expect(badge).toBeVisible()
+  // 徽章文字与自身底色的对比度（无障碍 AA 要求正文 ≥ 4.5:1）
+  const contrast = await badge.evaluate(element => {
+    const luminance = (color: string) => {
+      const [r, g, b] = color.match(/[\d.]+/g)!.slice(0, 3).map(Number).map(channel => {
+        const s = channel / 255
+        return s <= 0.03928 ? s / 12.92 : ((s + 0.055) / 1.055) ** 2.4
+      })
+      return 0.2126 * r + 0.7152 * g + 0.0722 * b
+    }
+    const style = getComputedStyle(element)
+    const [light, dark] = [luminance(style.color), luminance(style.backgroundColor)].sort((a, b) => b - a)
+    return (light + 0.05) / (dark + 0.05)
+  })
+  expect(contrast).toBeGreaterThanOrEqual(4.5)
+})
+
+test('AutoLoop 模拟：静默轮询保留答复、焦点和提交资格，内容更新时保留草稿并提示确认', async ({ page }) => {
   await seedAuth(page)
   await mockApis(page)
   const api = await mockAutoLoop(page, { decisions: [decisionFixture('polling', { options: [] })] })
@@ -3178,9 +3392,11 @@ test('AutoLoop 模拟：静默轮询保留答复、焦点和提交资格，版�
   api.decisions[0] = { ...api.decisions[0], contentVersion: 3, question: '补充新的决定信息', updatedAt: '2026-11-14T08:03:00Z' }
   await page.clock.fastForward(10000)
   await expect(dialog.getByRole('region', { name: '待决定问题' })).toContainText('补充新的决定信息')
-  await expect(reply).toHaveValue('')
-  await expect(submit).toBeDisabled()
-  await expect(dialog.getByRole('status')).toContainText('请重新阅读问题并确认答复')
+  // 后台更新不再清空正在填写的内容：提示放在固定的操作栏里，由用户确认答复是否仍适用
+  await expect(reply).toHaveValue('继续处理所需信息')
+  await expect(reply).toBeFocused()
+  await expect(submit).toBeEnabled()
+  await expect(dialog.getByRole('status')).toContainText('事项内容已更新，请确认你的答复仍然适用')
   expect(api.calls).toHaveLength(0)
 })
 
@@ -3196,17 +3412,17 @@ test('AutoLoop 模拟：412 内容更新清空选择，重新阅读后以新版�
   await page.goto('/#/super-assistant?decision=versioned')
   const dialog = page.getByRole('dialog', { name: '决策事项', exact: true })
   await dialog.getByRole('radio', { name: '继续当前方案', exact: true }).check()
-  await dialog.getByRole('textbox', { name: '补充答复' }).fill('旧版补充')
+  await dialog.getByRole('textbox', { name: '其他答复（可选）' }).fill('旧版补充')
   await dialog.getByRole('button', { name: '提交决定', exact: true }).click()
   await expect(dialog.getByText('更新后的待决定问题', { exact: true })).toBeVisible()
   await expect(dialog.getByRole('status').filter({ hasText: '事项内容已更新' })).toContainText('请重新阅读问题并确认答复')
   await expect(dialog.getByRole('radio', { name: '继续当前方案', exact: true })).not.toBeChecked()
-  await expect(dialog.getByRole('textbox', { name: '补充答复' })).toHaveValue('')
+  await expect(dialog.getByRole('textbox', { name: '其他答复（可选）' })).toHaveValue('')
   await expect(dialog.getByRole('button', { name: '提交决定', exact: true })).toBeDisabled()
   expect(api.calls).toHaveLength(1)
-  await dialog.getByRole('textbox', { name: '补充答复' }).fill('重新阅读后的补充')
+  await dialog.getByRole('textbox', { name: '其他答复（可选）' }).fill('重新阅读后的补充')
   await dialog.getByRole('button', { name: '提交决定', exact: true }).click()
-  await expect(page.getByText('已收到你的决定', { exact: true })).toBeVisible()
+  await expect(page.getByText('已提交决定', { exact: true })).toBeVisible()
   await expect(dialog.getByText('当前没有需要你决定的事项。', { exact: true })).toBeVisible()
   expect(api.calls).toHaveLength(2)
   expect(api.calls[0].body.expectedContentVersion).toBe(2)
@@ -3230,17 +3446,18 @@ test('AutoLoop 模拟：断线关闭重开后核实原提交，核实中不重�
   const dialog = page.getByRole('dialog', { name: '决策事项', exact: true })
   const verify = dialog.getByRole('button', { name: '核实上次提交', exact: true })
   await dialog.getByRole('radio', { name: '继续当前方案', exact: true }).check()
-  await dialog.getByRole('textbox', { name: '补充答复' }).fill('保留这份原答复')
+  await dialog.getByRole('textbox', { name: '其他答复（可选）' }).fill('保留这份原答复')
   await dialog.getByRole('button', { name: '提交决定', exact: true }).click()
   await expect(verify).toBeEnabled()
-  await expect(page.getByText('已收到你的决定', { exact: true })).toHaveCount(0)
+  await expect(page.getByText('已提交决定', { exact: true })).toHaveCount(0)
+  // 提交结果未确认时草稿已交出去：关闭弹窗直接放行，不弹「未提交」确认
   await page.keyboard.press('Escape')
   await expect(dialog).toHaveCount(0)
   const retryMenu = await openChatActionsMenu(page)
   await retryMenu.locator('[data-ctx-item="decisions"]').click()
-  await expect(dialog.getByRole('heading', { name: /^待办事项/ })).toHaveText(/待办事项\s*0/)
+  await expect(dialog.getByRole('heading', { name: /^待决策/ })).toHaveText(/待决策\s*0/)
   await dialog.getByRole('region', { name: '未核实的提交' }).getByRole('button', { name: '决策 retry', exact: true }).click()
-  await expect(dialog.getByRole('button', { name: '关闭本地事项', exact: true })).toHaveCount(0)
+  await expect(dialog.getByRole('button', { name: '关闭此事项', exact: true })).toHaveCount(0)
   try {
     await verify.click()
     await expect.poll(() => api.calls.length).toBe(2)
@@ -3253,7 +3470,7 @@ test('AutoLoop 模拟：断线关闭重开后核实原提交，核实中不重�
   } finally {
     release()
   }
-  await expect(page.getByText('已收到你的决定', { exact: true })).toBeVisible()
+  await expect(page.getByText('已提交决定', { exact: true })).toBeVisible()
   await expect(page).toHaveURL(/decisions=1/)
   await expect(dialog.getByRole('region', { name: '未核实的提交' })).toHaveCount(0)
   await expect(dialog.getByText('当前没有需要你决定的事项。', { exact: true })).toBeVisible()
@@ -3284,7 +3501,7 @@ for (const { status, resultingStatus } of [
     await expect(dialog.getByRole('region', { name: '决策操作' })).toHaveCount(0)
     await expect(dialog.getByRole('alert')).toHaveCount(0)
     await expect(dialog.getByRole('region', { name: '动作步骤' })).toHaveCount(0)
-    await expect(page.getByText('已关闭本地事项', { exact: true })).toHaveCount(0)
+    await expect(page.getByText('已关闭此事项', { exact: true })).toHaveCount(0)
     expect(api.decisions[0].status).toBe(resultingStatus)
     expect(api.decisions[0].contentVersion).toBe(3)
     expect(api.calls).toHaveLength(1)
@@ -3300,7 +3517,7 @@ for (const { status, resultingStatus } of [
     await expect(noDecision).toBeVisible()
     await expect(dialog.getByRole('region', { name: '决策操作' })).toHaveCount(0)
     await dialog.getByRole('button', { name: '返回事项列表', exact: true }).click()
-    await expect(dialog.getByRole('heading', { name: /^待办事项/ })).toBeFocused()
+    await expect(dialog.getByRole('heading', { name: /^待决策/ })).toBeFocused()
     expect(api.calls).toHaveLength(1)
   })
 }

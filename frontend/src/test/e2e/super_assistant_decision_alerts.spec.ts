@@ -216,10 +216,11 @@ test.describe('待处理决策事项提醒', () => {
     const dialog = page.getByRole('dialog', { name: '决策事项', exact: true })
     await expect(dialog).toBeVisible()
     await expect(dialog.getByText('决定由谁刷新镜像 pin 并重新部署').first()).toBeVisible()
-    await expect(page).toHaveURL(/decisions=1/)
+    // 待办恰好一项：直接进入这条事项，地址栏随之可回溯
+    await expect(page).toHaveURL(/decision=d-1/)
 
     // 弹窗只保留待决策清单：没有状态分区、处理历史与记录筛选
-    await expect(dialog.getByRole('heading', { name: '待办事项' })).toBeVisible()
+    await expect(dialog.getByRole('heading', { name: '待决策' })).toBeVisible()
     await expect(dialog.getByRole('tab')).toHaveCount(0)
     await expect(dialog.getByText('待我处理')).toHaveCount(0)
     await expect(dialog.getByText('处理记录')).toHaveCount(0)
@@ -282,15 +283,15 @@ test.describe('待处理决策事项提醒', () => {
     await expect(bell).toHaveCSS('animation-name', 'none')
 
     // 弹窗内处理后同步对齐：卡片与标题角标立即消失，而不是滞后到下一轮轮询
-    await dialog.getByRole('button', { name: '关闭本地事项', exact: true }).click()
-    const confirmation = page.getByRole('dialog', { name: '关闭本地事项？', exact: true })
+    await dialog.getByRole('button', { name: '关闭此事项', exact: true }).click()
+    const confirmation = page.getByRole('dialog', { name: '关闭此事项？', exact: true })
     await expect(confirmation).toBeVisible()
     // 确认之前不产生任何写入：既没有关闭请求，也没有其它决策变更
     expect(state.handled).toEqual([])
     expect(state.mutations).toEqual([])
     await confirmation.getByRole('button', { name: '确认关闭', exact: true }).click()
     // 关闭结果当场告知用户
-    await expect(toasts(page, '已关闭本地事项')).toHaveCount(1)
+    await expect(toasts(page, '已关闭此事项')).toHaveCount(1)
     await expect.poll(() => state.handled).toEqual(['d-2'])
     await expect.poll(() => state.mutations).toEqual(['POST /api/v2/super-assistant/autoloop/decision-items/d-2/mark-handled'])
     await expect(page.getByTestId('super-assistant-pending-decisions')).toHaveCount(0)
@@ -503,20 +504,26 @@ test.describe('待处理决策事项提醒', () => {
     expect(await notificationsOf(page)).toEqual([])
   })
 
-  test('深链打开已无需决定的事项：只说明无需决定，不再提供状态、历史与筛选视图', async ({ page }) => {
+  test('深链打开已无需决定的事项：说明无需决定并给出处理结果，不再提供状态、历史与筛选视图', async ({ page }) => {
     await seedAuth(page)
-    await mockDecisionAlerts(page, [decision('d-16', new Date().toISOString(), '已由他人处理的事项', 'handled')])
+    await mockDecisionAlerts(page, [{
+      ...decision('d-16', new Date().toISOString(), '已由他人处理的事项', 'handled'),
+      resolution: { kind: 'handled', actor: 'u-2', at: '2026-11-24T23:00:00Z' },
+    }])
     await page.goto('/#/super-assistant?decision=d-16')
     const dialog = page.getByRole('dialog', { name: '决策事项', exact: true })
     await expect(dialog).toBeVisible()
     await expect(dialog.getByText('此事项已无需你决定。')).toBeVisible()
+    // 被关闭的事项因此有处可查：谁、何时、做了什么
+    await expect(dialog.getByRole('heading', { name: '已由他人处理的事项', exact: true })).toBeVisible()
+    await expect(dialog.getByText(/^其他人已于 \d{4}-\d{2}-\d{2} \d{2}:\d{2} 关闭此事项。$/)).toBeVisible()
     await expect(dialog.getByText('当前没有需要你决定的事项。')).toBeVisible()
     await expect(dialog.getByRole('tab')).toHaveCount(0)
     await expect(dialog.getByRole('group', { name: '处理记录筛选' })).toHaveCount(0)
     await expect(dialog.getByText('处理历史')).toHaveCount(0)
     await expect(dialog.getByText('写回失败')).toHaveCount(0)
     await expect(dialog.getByText('结果未知')).toHaveCount(0)
-    await expect(dialog.getByRole('button', { name: '关闭本地事项', exact: true })).toHaveCount(0)
+    await expect(dialog.getByRole('button', { name: '关闭此事项', exact: true })).toHaveCount(0)
     await expect(dialog.getByRole('button', { name: '提交决定', exact: true })).toHaveCount(0)
   })
 

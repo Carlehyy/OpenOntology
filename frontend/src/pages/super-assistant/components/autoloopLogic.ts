@@ -10,7 +10,6 @@ export const STEP_LABEL = {
   never_sent: '从未发送', queued: '排队中', sending: '发送中', unknown: '结果未知',
   failed: '失败', confirmed: '已确认',
 } as const
-export const SOURCE_LABEL = { watchdog: '看门狗', assistant: '助手', kernel_fallback: '内核兜底' } as const
 export const PRIORITY_LABEL = { high: '高', medium: '中', low: '低' } as const
 const isUnfinished = (status: DecisionStatus) => UNFINISHED_STATUSES.includes(status)
 
