@@ -192,6 +192,31 @@ def test_miss_model_failure_still_lands_in_existing_fallback(feature_sessions, o
         assert decision.source == "kernel_fallback" and decision.status == "open"
 
 
+def test_kernel_fallback_card_reads_plain_language_while_the_fact_keeps_the_code(
+        feature_sessions, owner, monkeypatch):
+    def invalid(db, **kwargs):
+        raise planner.PlanningError("invalid_model_output")
+
+    monkeypatch.setattr(planner, "plan_event", invalid)
+    _forbid_connector(monkeypatch)
+    event_id, work_id = _admit(feature_sessions, owner)
+    dispatching.process_dispatch(work_id, session_factory=feature_sessions)
+    with feature_sessions() as db:
+        decision = db.scalar(select(AutoLoopDecision))
+        assert decision.source == "kernel_fallback" and decision.status == "open"
+        # The card addresses the owner; the bare refusal code never reaches it.
+        assert decision.current_evidence["factsSummary"] == (
+            "系统自动研判这条事件时出错，没能给出可选方案。请阅读原始内容后，写下你的处理意见。")
+        assert "invalid_model_output" not in decision.current_evidence["factsSummary"]
+        assert decision.options == [] and decision.title == "AutoLoop 事件需要确认"
+        fallback = db.scalar(select(AutoLoopEvent).where(AutoLoopEvent.parent_event_id == event_id,
+            AutoLoopEvent.type == "routing.fallback"))
+        assert fallback.error == "invalid_model_output"
+        assert fallback.data["reason"] == "invalid_model_output"
+        assert fallback.decision_item_id == decision.id
+        assert db.get(AutoLoopDispatch, work_id).state == "done"
+
+
 def test_planner_rejects_readonly_model_write_output(monkeypatch):
     monkeypatch.setattr(planner, "select_llm_model_config", lambda **kw: object())
     monkeypatch.setattr(planner, "llm_call_kwargs", lambda config: {"model": "fixture"})
@@ -210,6 +235,39 @@ def test_planner_rejects_readonly_model_write_output(monkeypatch):
             payload={}, workspace_id="workspace-a", decision_only=True)
     assert "未命中任何已启用规则" in prompts[0] and "禁止 create_task 与 append_task" in prompts[0]
     assert "看门狗只读研判" in prompts[1]
+
+
+def test_decision_prompts_address_the_human_decider_without_weakening_boundaries(monkeypatch):
+    monkeypatch.setattr(planner, "select_llm_model_config", lambda **kw: object())
+    monkeypatch.setattr(planner, "llm_call_kwargs", lambda config: {"model": "fixture"})
+    prompts = []
+
+    def chat(kwargs, messages, tools):
+        prompts.append(messages[0]["content"])
+        return {"content": json.dumps({"action": "ignore", "reason": "仅等待外部条件"})}
+
+    monkeypatch.setattr(provider, "chat", chat)
+    planner.plan_event(db=None, event=SimpleNamespace(type="notification.received"),
+        payload={}, workspace_id="workspace-a", decision_only=True, decision_purpose="miss")
+    planner.plan_event(db=None, event=SimpleNamespace(type="watchdog.observed"),
+        payload={}, workspace_id="workspace-a", decision_only=True)
+    planner.plan_event(db=None, event=SimpleNamespace(type="decision.answered"),
+        payload={}, workspace_id="workspace-a")
+    schema = json.dumps(planner.Plan.model_json_schema(), ensure_ascii=False)
+    for prompt in prompts:
+        # The audience constraints ride along on every decision-capable prompt,
+        # including both read-only dialects...
+        assert "写给人类决策者看的，读者不是系统" in prompt
+        assert "不超过 150 字" in prompt and "不超过 80 字" in prompt and "不超过 60 字" in prompt
+        assert "不要出现工具名、字段名、内部标识、运行编号或提交号" in prompt
+        assert "推荐只通过 recommendedOptionId 表达" in prompt
+        # ...the embedded contract stays the unchanged Plan schema...
+        assert prompt.count(schema) == 1
+    # ...and every original boundary sentence survives verbatim.
+    assert "只能 create_decision 或 ignore，禁止 create_task 与 append_task。" in prompts[0]
+    assert "看门狗只读研判，只能 create_decision 或 ignore。" in prompts[1]
+    assert "仅允许 create_task、append_task、create_decision、ignore。" in prompts[2]
+    assert "不修改 Issue 状态，不操作任务实例。" in prompts[2]
 
 
 def test_answered_reentry_without_rule_records_completion_without_model(feature_sessions, owner, monkeypatch):

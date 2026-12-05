@@ -4336,6 +4336,8 @@
     "tests/super_assistant/autoloop/test_profile_revision.py::test_watchdog_freezes_source_and_withdraws_previous_source_card_after_switch[sqlite-unavailable]": 8.959419916849583,
     "tests/super_assistant/autoloop/test_routing_policy.py::test_answered_reentry_without_rule_records_completion_without_model": 0.3597973750438541,
     "tests/super_assistant/autoloop/test_routing_policy.py::test_bound_rule_with_empty_description_uses_original_in_comment": 0.40334016596898437,
+    "tests/super_assistant/autoloop/test_routing_policy.py::test_decision_prompts_address_the_human_decider_without_weakening_boundaries": 0.2566,
+    "tests/super_assistant/autoloop/test_routing_policy.py::test_kernel_fallback_card_reads_plain_language_while_the_fact_keeps_the_code": 0.4938,
     "tests/super_assistant/autoloop/test_routing_policy.py::test_miss_creates_local_readonly_decision_without_connector_or_writes": 0.4508994158823043,
     "tests/super_assistant/autoloop/test_routing_policy.py::test_miss_ignore_records_fact_only": 0.365354125155136,
     "tests/super_assistant/autoloop/test_routing_policy.py::test_miss_ignores_historical_binding_and_never_appends": 0.43961787479929626,

@@ -186,6 +186,13 @@ def _decision(db, event, payload, *, source, reason, plan=None, workspace_id=Non
     return row
 
 
+# The fallback card is read by the owner; the raw refusal code stays on the
+# routing.fallback audit fact, never on the decision shown to the human.
+_FALLBACK_FACTS_SUMMARY = (
+    "系统自动研判这条事件时出错，没能给出可选方案。请阅读原始内容后，写下你的处理意见。"
+)
+
+
 def route_event(db, event, prepared):
     owner = db.get(User, event.owner_id, populate_existing=True)
     if owner is None or not owner.is_active:
@@ -341,7 +348,7 @@ def route_event(db, event, prepared):
         attempt.rollback()
         # Remote/provider exception text may contain credentials or hostile text.
         reason = exc.code if isinstance(exc, templates.RenderError) else str(exc) if isinstance(exc, planner.PlanningError) else "routing_validation_failed"
-        decision = _decision(db, event, payload, source="kernel_fallback", reason=reason,
+        decision = _decision(db, event, payload, source="kernel_fallback", reason=_FALLBACK_FACTS_SUMMARY,
             workspace_id=workspace_id, source_ref=reference)
         store.append_event(db, owner_id=event.owner_id, receipt_id=event.receipt_id,
             type="routing.fallback", source_kind=event.source_kind, source_system=event.source_system,
