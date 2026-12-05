@@ -301,7 +301,7 @@ export default function RunHistory() {
 
   return (
     <div className="flex h-full min-h-0 flex-col gap-3 overflow-hidden bg-[var(--color-bg-base)] p-4 text-foreground">
-      <section className="shrink-0 overflow-hidden rounded-xl border border-border bg-card shadow-[var(--shadow-sm)]">
+      <section className="shrink-0 overflow-hidden rounded-xl border border-border bg-card [box-shadow:var(--shadow-sm)]">
         <header className="flex items-start justify-between gap-4 px-5 py-3.5">
           <div>
             <div className="mb-1 flex items-center gap-2 text-[11px] font-medium text-brand-ink">
@@ -332,7 +332,7 @@ export default function RunHistory() {
         </div>
       </section>
 
-      <section className="flex min-h-0 flex-1 flex-col overflow-hidden rounded-xl border border-border bg-card shadow-[var(--shadow-sm)]">
+      <section className="flex min-h-0 flex-1 flex-col overflow-hidden rounded-xl border border-border bg-card [box-shadow:var(--shadow-sm)]">
         <header className="shrink-0 border-b border-border px-5">
           <form
             className="flex flex-wrap items-center gap-2 py-3"

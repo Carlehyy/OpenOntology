@@ -17,6 +17,9 @@
  *    文字色不渲染且 hex 扫描抓不住，此规则补上该盲区。不设棘轮：存量已清零。
  * 5. 棘轮下沉：登记文件的数量减少时必须同步收紧 manifest（数量改小、
  *    清零即移除登记），否则报“棘轮可下沉”。新文件不允许登记进 manifest。
+ * 6. 令牌阴影类只允许任意属性形态 [box-shadow:var(--shadow-*)]；
+ *    shadow-[var(--shadow-*)] 在 TW3 下被解析为阴影颜色任意值，不产出
+ *    box-shadow 声明（模态/弹层因此无投影），出现即报错。不设棘轮：存量已清零。
  *
  * TS/TSX 侧另有 ESLint 同源约束（编辑器实时报错），豁免名单同样派生自
  * color-gate-manifest.mjs；本脚本是权威门禁，两者扫描口径保持一致。
@@ -117,6 +120,21 @@ for (const file of sourceFiles(srcRoot)) {
     if (!definedColorVars.has(match[1])) {
       errors.push(`未定义 var 引用：${rel} 引用了 ${match[1]}，但所有 css 源中均无此定义（令牌名笔误会让背景/文字色静默失效；正确浅底令牌形如 --color-danger-bg）。`)
     }
+  }
+}
+
+// —— 令牌阴影类错误形态 ——
+// shadow-[var(--shadow-*)] 在 TW3 下被解析为阴影颜色任意值，不产出
+// box-shadow 声明（模态/弹层因此无投影）；正确写法是任意属性
+// [box-shadow:var(--shadow-*)]，变体前缀（hover:/focus:/dark:…）原样保留。
+const SHADOW_TOKEN_RE = /shadow-\[var\(--shadow-/g
+for (const file of sourceFiles(srcRoot)) {
+  const rel = relative(srcRoot, file).split(sep).join('/')
+  if (rel.startsWith('test/')) continue
+  const source = readFileSync(file, 'utf8')
+  for (const match of source.matchAll(SHADOW_TOKEN_RE)) {
+    const line = source.slice(0, match.index).split('\n').length
+    errors.push(`令牌阴影类错误形态：${rel}:${line}\n  → 改用 [box-shadow:var(--shadow-*)]（变体前缀如 hover: 原样保留）；shadow-[var(--shadow-*)] 会被 Tailwind 解析为阴影颜色任意值，不产出 box-shadow。`)
   }
 }
 

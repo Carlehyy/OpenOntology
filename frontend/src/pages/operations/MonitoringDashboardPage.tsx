@@ -53,7 +53,7 @@ const DASHBOARDS_QUERY_KEY = ['operations-dashboards'] as const
 
 function CreateDashboardCard({ onCreate }: { onCreate: () => void }) {
   return (
-    <article className={`group flex ${DASHBOARD_TILE_MIN_H} flex-col items-center justify-center rounded-2xl border border-dashed border-brand-line bg-brand-soft p-6 text-center transition-all hover:border-brand hover:shadow-[var(--shadow-md)] dark:bg-[color-mix(in_srgb,var(--color-accent-soft)_45%,transparent)]`}>
+    <article className={`group flex ${DASHBOARD_TILE_MIN_H} flex-col items-center justify-center rounded-2xl border border-dashed border-brand-line bg-brand-soft p-6 text-center transition-all hover:border-brand hover:[box-shadow:var(--shadow-md)] dark:bg-[color-mix(in_srgb,var(--color-accent-soft)_45%,transparent)]`}>
       <div className="flex h-12 w-12 items-center justify-center rounded-full bg-brand text-[var(--color-text-inverse)] shadow-sm transition-transform group-hover:scale-105">
         <Plus size={22} />
       </div>
@@ -252,7 +252,7 @@ export default function MonitoringDashboardPage() {
   return (
     <div className="min-h-full" data-testid="operations-dashboard-workbench">
       <section
-        className="mb-4 flex flex-wrap items-center gap-3 rounded-xl border border-border bg-card px-4 py-3 shadow-[var(--shadow-sm)]"
+        className="mb-4 flex flex-wrap items-center gap-3 rounded-xl border border-border bg-card px-4 py-3 [box-shadow:var(--shadow-sm)]"
         aria-label="看板筛选"
       >
         <div className="relative w-full sm:w-72">

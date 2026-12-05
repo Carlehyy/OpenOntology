@@ -294,7 +294,7 @@ export default function IntegratedRegisterDialog({ onClose, onRegistered }: {
   const selectedConnection = connections.find(item => item.id === connectionId)
   const modeButtonClass = (active: boolean) =>
     `h-7 rounded-md px-3 text-xs font-medium transition focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring ${active
-      ? 'bg-card text-foreground shadow-[var(--shadow-sm)]'
+      ? 'bg-card text-foreground [box-shadow:var(--shadow-sm)]'
       : 'text-muted-foreground hover:text-foreground'}`
 
   return (

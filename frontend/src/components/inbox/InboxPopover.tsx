@@ -106,7 +106,7 @@ export default function InboxPopover({
         <section
           id="global-inbox-popover"
           aria-label="收件箱消息"
-          className="fixed left-3 right-3 top-[58px] z-50 origin-top-right overflow-hidden rounded-2xl border border-[var(--color-border)] bg-[var(--color-popover)] shadow-[var(--shadow-lg)] animate-slide-up motion-reduce:animate-none sm:absolute sm:left-auto sm:right-0 sm:top-auto sm:mt-2 sm:w-[448px]"
+          className="fixed left-3 right-3 top-[58px] z-50 origin-top-right overflow-hidden rounded-2xl border border-[var(--color-border)] bg-[var(--color-popover)] [box-shadow:var(--shadow-lg)] animate-slide-up motion-reduce:animate-none sm:absolute sm:left-auto sm:right-0 sm:top-auto sm:mt-2 sm:w-[448px]"
         >
           <header className="flex min-h-[72px] items-center gap-3 border-b border-[var(--color-border)] px-4 py-3.5">
             <div className="min-w-0 flex-1">

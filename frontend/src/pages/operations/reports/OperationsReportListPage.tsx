@@ -34,7 +34,7 @@ function ReportCard({ report, canWrite, onOpen, onEdit, onDelete }: {
   onDelete: () => void
 }) {
   return (
-    <article className="group flex min-h-[190px] flex-col overflow-hidden rounded-2xl border border-border bg-card transition-all duration-200 hover:-translate-y-0.5 hover:border-brand-line hover:shadow-[var(--shadow-md)]">
+    <article className="group flex min-h-[190px] flex-col overflow-hidden rounded-2xl border border-border bg-card transition-all duration-200 hover:-translate-y-0.5 hover:border-brand-line hover:[box-shadow:var(--shadow-md)]">
       <div className="flex flex-col p-4 pb-2.5">
         <div className="flex min-h-10 items-start gap-3">
           <span className="flex h-9 w-9 shrink-0 items-center justify-center rounded-xl bg-brand-soft text-brand-ink">
@@ -174,7 +174,7 @@ export default function OperationsReportListPage() {
 
   return (
     <div className="min-h-full" data-testid="operations-report-list">
-      <section className="mb-4 flex flex-wrap items-center gap-3 rounded-xl border border-border bg-card px-4 py-3 shadow-[var(--shadow-sm)]" aria-label="报告册筛选">
+      <section className="mb-4 flex flex-wrap items-center gap-3 rounded-xl border border-border bg-card px-4 py-3 [box-shadow:var(--shadow-sm)]" aria-label="报告册筛选">
         <div className="relative w-full sm:w-72">
           <Search size={14} className="pointer-events-none absolute left-3 top-1/2 -translate-y-1/2 text-[var(--color-text-tertiary)]" />
           <input
